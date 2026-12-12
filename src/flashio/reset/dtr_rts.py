@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 
 from flashio._validation import require_non_negative_float
 from flashio.errors import BootloaderEntryError, TransportError
@@ -18,6 +19,17 @@ __all__ = [
     "EspClassicReset",
     "EspUsbJtagReset",
 ]
+
+
+_USB_RESET_ERRNOS: frozenset[int] = frozenset({errno.EPIPE, errno.ENODEV})
+
+
+def _is_usb_reset_disconnect(err: TransportError | OSError) -> bool:
+    """Return True if *err* represents an expected USB peripheral reset disconnect."""
+    target: BaseException | None = err.__cause__ if isinstance(err, TransportError) else err
+    if isinstance(target, BrokenPipeError):
+        return True
+    return isinstance(target, OSError) and target.errno in _USB_RESET_ERRNOS
 
 
 def _validate_delay(value: float, name: str) -> float:
@@ -167,7 +179,9 @@ class EspClassicReset:
         finally:
             if not lines_released:
                 with contextlib.suppress(TransportError, OSError):
-                    await transport.set_lines(dtr=False, rts=False)
+                    await transport.set_lines(rts=False)
+                with contextlib.suppress(TransportError, OSError):
+                    await transport.set_lines(dtr=False)
 
 
 class EspUsbJtagReset:
@@ -230,7 +244,9 @@ class EspUsbJtagReset:
         finally:
             if not lines_released:
                 with contextlib.suppress(TransportError, OSError):
-                    await transport.set_lines(dtr=False, rts=False)
+                    await transport.set_lines(rts=False)
+                with contextlib.suppress(TransportError, OSError):
+                    await transport.set_lines(dtr=False)
 
     async def invoke(self, transport: ByteTransport) -> None:
         """Invoke bootloader entry (implements :class:`~flashio.reset.ResetStrategy`)."""
@@ -250,7 +266,10 @@ class EspUsbJtagReset:
             await asyncio.sleep(self.reset_delay_s)
         # On native USB-Serial/JTAG, asserting RTS=True may reset the USB peripheral
         # immediately so releasing RTS can legitimately raise EPIPE/ENODEV.
-        with contextlib.suppress(TransportError, OSError):
+        try:
             await transport.set_lines(dtr=False, rts=False)
+        except (TransportError, OSError) as err:
+            if not _is_usb_reset_disconnect(err):
+                raise BootloaderEntryError(f"ESP USB-Serial/JTAG app reset failed: {err}") from err
         if self.settle_delay_s > 0:
             await asyncio.sleep(self.settle_delay_s)

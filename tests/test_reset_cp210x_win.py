@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import ctypes
 import sys
 import types
@@ -34,6 +35,8 @@ def _install_fake_win32(
     recorded: dict[str, Any],
     *,
     write_status: int = 0x00,
+    fail_on_write_call: int | None = None,
+    fail_write_status: int = 0x03,
     dll_load_error: OSError | None = None,
     missing_export: bool = False,
     create_file_handle: int = 0x1234,
@@ -45,10 +48,16 @@ def _install_fake_win32(
         def __init__(self) -> None:
             self.argtypes: list[Any] = []
             self.restype: Any = None
+            self._calls = 0
 
         def __call__(self, handle: Any, mask: int, latch: int) -> int:
+            self._calls += 1
             raw_handle = handle.value if isinstance(handle, ctypes.c_void_p) else int(handle)
-            recorded.setdefault("writes", []).append((raw_handle, int(mask), int(latch)))
+            entry = (raw_handle, int(mask), int(latch))
+            recorded.setdefault("writes", []).append(entry)
+            recorded.setdefault("events", []).append(("write", *entry))
+            if fail_on_write_call is not None and self._calls == fail_on_write_call:
+                return fail_write_status
             return write_status
 
     class _FakeDll:
@@ -76,6 +85,7 @@ def _install_fake_win32(
         def __call__(self, handle: Any) -> int:
             raw_handle = handle.value if isinstance(handle, ctypes.c_void_p) else int(handle)
             recorded.setdefault("closed", []).append(raw_handle)
+            recorded.setdefault("events", []).append(("close", raw_handle))
             return 1
 
     kernel32 = types.SimpleNamespace(CreateFileW=_CreateFileW(), CloseHandle=_CloseHandle())
@@ -227,3 +237,58 @@ async def test_cp210x_win_error_paths(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delattr(ctypes, "WinDLL", raising=False)
     with pytest.raises(BootloaderEntryError, match="only available on Windows"):
         load_cp210x_runtime_dll()
+
+
+async def test_cp210x_win_restores_idle_latch_before_close_on_failure_and_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Mid-pattern WriteLatch failure on call 3 restores idle-high (0x30, 0x30) before CloseHandle.
+    recorded_fail: dict[str, Any] = {}
+    handle = 0xABCD
+    _install_fake_win32(
+        monkeypatch,
+        recorded_fail,
+        fail_on_write_call=3,
+        fail_write_status=0x03,
+        create_file_handle=handle,
+    )
+    fast_pattern = tuple(GpioPattern(pins=step.pins, delay_s=0.0) for step in SLZB07_GPIO_PATTERN)
+    async with MemoryTransport() as tx:
+        with pytest.raises(BootloaderEntryError, match="CP210x_DEVICE_IO_FAILED"):
+            await Cp210xReset(port="COM4", steps=fast_pattern, settle_delay_s=0.0).invoke(tx)
+
+    assert recorded_fail["closed"] == [handle]
+    assert recorded_fail["events"] == [
+        ("write", handle, 0x0030, 0x0030),
+        ("write", handle, 0x0030, 0x0000),
+        ("write", handle, 0x0030, 0x0010),
+        ("write", handle, 0x0030, 0x0030),
+        ("close", handle),
+    ]
+
+    # 2. CancelledError during a step delay also restores idle-high (0x30, 0x30) before CloseHandle.
+    recorded_cancel: dict[str, Any] = {}
+    cancel_handle = 0xD00D
+    _install_fake_win32(monkeypatch, recorded_cancel, create_file_handle=cancel_handle)
+    slow_pattern = (
+        GpioPattern(pins={4: True, 5: True}, delay_s=0.0),
+        GpioPattern(pins={4: False, 5: False}, delay_s=10.0),
+        GpioPattern(pins={4: True, 5: False}, delay_s=0.0),
+        GpioPattern(pins={4: True, 5: True}, delay_s=0.0),
+    )
+    async with MemoryTransport() as tx:
+        task = asyncio.create_task(Cp210xReset(port="COM4", steps=slow_pattern, settle_delay_s=0.0).invoke(tx))
+        async with asyncio.timeout(1.0):
+            while len(recorded_cancel.get("writes", [])) < 2:
+                await asyncio.sleep(0.005)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert recorded_cancel["closed"] == [cancel_handle]
+    assert recorded_cancel["events"] == [
+        ("write", cancel_handle, 0x0030, 0x0030),
+        ("write", cancel_handle, 0x0030, 0x0000),
+        ("write", cancel_handle, 0x0030, 0x0030),
+        ("close", cancel_handle),
+    ]

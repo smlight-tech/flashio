@@ -1199,3 +1199,90 @@ async def test_esp_usb_jtag_reset_strategy_sequence_and_app_reset(monkeypatch: p
         await strategy.invoke(tcp)
     with pytest.raises(BootloaderEntryError, match="SerialControl"):
         await strategy.reset_to_app(tcp)
+
+
+async def test_esp_usb_jtag_enter_bootloader_failure_and_cancel_cleanup_order() -> None:
+    # Failing on call 1 must deassert RTS before DTR in finally cleanup.
+    events: list[tuple[Any, ...]] = []
+    async with _RecordingSerialTransport(
+        events,
+        fail_on_call=1,
+        fail_exc=TransportError("initial line write failed"),
+    ) as tx:
+        strategy = EspUsbJtagReset(idle_delay_s=0.0, strap_delay_s=0.0, reset_delay_s=0.0, settle_delay_s=0.0)
+        with pytest.raises(BootloaderEntryError, match="ESP USB-Serial/JTAG bootloader reset failed"):
+            await strategy.enter_bootloader(tx)
+        assert events == [
+            ("set_lines", None, False),
+            ("set_lines", None, False),
+            ("set_lines", False, None),
+        ]
+
+    # CancelledError during strap_delay_s must also deassert RTS before DTR.
+    cancel_events: list[tuple[Any, ...]] = []
+    async with _RecordingSerialTransport(cancel_events) as tx:
+        strategy = EspUsbJtagReset(idle_delay_s=0.0, strap_delay_s=10.0, reset_delay_s=0.0, settle_delay_s=0.0)
+        task = asyncio.create_task(strategy.enter_bootloader(tx))
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert cancel_events[-2:] == [
+            ("set_lines", None, False),
+            ("set_lines", False, None),
+        ]
+
+
+async def test_esp_usb_jtag_reset_to_app_errno_scoping(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def _no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
+    strategy = EspUsbJtagReset(reset_delay_s=0.05, settle_delay_s=0.02)
+
+    # 1. Tolerates TransportError wrapping OSError(EPIPE) and OSError(ENODEV) on RTS release.
+    for err_no, msg in ((errno.EPIPE, "Broken pipe"), (errno.ENODEV, "No such device")):
+        events: list[tuple[Any, ...]] = []
+        wrapped = TransportError(f"USB disconnect ({msg})")
+        wrapped.__cause__ = OSError(err_no, msg)
+        tx = _RecordingSerialTransport(events, fail_on_call=2, fail_exc=wrapped)
+        await tx.open()
+        try:
+            await strategy.reset_to_app(tx)
+        finally:
+            await tx.close(clear_lines=False)
+        assert events == [
+            ("set_lines", False, True),
+            ("set_lines", False, False),
+        ]
+
+    # 2. Propagates TransportError wrapping OSError(EACCES) on RTS release as BootloaderEntryError.
+    events = []
+    eacces_wrapped = TransportError("Permission denied")
+    eacces_wrapped.__cause__ = OSError(errno.EACCES, "Permission denied")
+    tx_eacces = _RecordingSerialTransport(events, fail_on_call=2, fail_exc=eacces_wrapped)
+    await tx_eacces.open()
+    try:
+        with pytest.raises(BootloaderEntryError, match="ESP USB-Serial/JTAG app reset failed"):
+            await strategy.reset_to_app(tx_eacces)
+    finally:
+        await tx_eacces.close(clear_lines=False)
+
+    # 3. Propagates non-disconnect OSError (EBADF) and bare TransportError on RTS release.
+    for exc in (OSError(errno.EBADF, "Bad file descriptor"), TransportError("unexpected transport failure")):
+        tx_err = _RecordingSerialTransport([], fail_on_call=2, fail_exc=exc)
+        await tx_err.open()
+        try:
+            with pytest.raises(BootloaderEntryError, match="ESP USB-Serial/JTAG app reset failed"):
+                await strategy.reset_to_app(tx_err)
+        finally:
+            await tx_err.close(clear_lines=False)
+
+    # 4. Initial set_lines(dtr=False, rts=True) TransportError raises BootloaderEntryError.
+    tx_init = _RecordingSerialTransport([], fail_on_call=1, fail_exc=TransportError("initial assert failed"))
+    await tx_init.open()
+    try:
+        with pytest.raises(BootloaderEntryError, match="ESP USB-Serial/JTAG app reset failed"):
+            await strategy.reset_to_app(tx_init)
+    finally:
+        await tx_init.close(clear_lines=False)

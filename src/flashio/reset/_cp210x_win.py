@@ -10,6 +10,7 @@ API loaded at runtime via ``ctypes.WinDLL`` — zero bundled binary blobs.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ctypes
 import os
 import re
@@ -191,7 +192,11 @@ async def execute_cp210x_win_patterns(
     existing_handle = _extract_win32_handle(transport)
     kernel32: Any = None
     owned_handle: int | None = None
+    handle: int | None = None
     port_label = port or "<open COM handle>"
+    idle_latch: tuple[int, int] | None = None
+    latch_attempted = False
+    pattern_completed = False
 
     try:
         if existing_handle is not None:
@@ -208,14 +213,22 @@ async def execute_cp210x_win_patterns(
 
         for pattern in patterns:
             mask, latch = pins_to_latch_mask(pattern.pins)
+            if idle_latch is None:
+                idle_latch = (mask, latch)
+            latch_attempted = True
             await asyncio.to_thread(_write_latch, dll, handle, mask, latch, port_label)
             if pattern.delay_s > 0:
                 await asyncio.sleep(pattern.delay_s)
+        pattern_completed = True
     except BootloaderEntryError:
         raise
     except (OSError, ValueError, TransportError) as err:
         raise BootloaderEntryError(f"Windows CP210x GPIO reset on {port_label!r} failed: {err}") from err
     finally:
+        if handle is not None and latch_attempted and not pattern_completed and idle_latch is not None:
+            restore_mask, restore_val = idle_latch
+            with contextlib.suppress(BootloaderEntryError, OSError):
+                await asyncio.to_thread(_write_latch, dll, handle, restore_mask, restore_val, port_label)
         if owned_handle is not None and kernel32 is not None:
             await asyncio.to_thread(kernel32.CloseHandle, ctypes.c_void_p(owned_handle))
 
