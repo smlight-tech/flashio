@@ -216,7 +216,10 @@ class SerialTransport:
         flush = getattr(serial_dev, "flush", None)
         if callable(flush):
             try:
-                await asyncio.to_thread(flush)
+                async with asyncio.timeout(_FLUSH_TIMEOUT):
+                    await asyncio.to_thread(flush)
+            except TimeoutError as err:
+                raise TransportError(f"Timed out draining serial TX buffer on {self.url}") from err
             except OSError as err:
                 raise TransportError(f"Failed to flush serial TX buffer on {self.url}: {err}") from err
         try:

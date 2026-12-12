@@ -222,11 +222,13 @@ async def test_serial_transport_real_pty_duplex_tap_and_eof() -> None:
             os.write(master_fd, b"OK")
             assert await tapped.read_exact(2, timeout=1.0) == b"OK"
 
-            # Closing master PTY fd wakes a pending read cleanly with EOF
-            pending_read = asyncio.create_task(tapped.read(8, timeout=2.0))
-            await asyncio.sleep(0.01)
-            os.close(master_fd)
-            assert await pending_read == b""
+            if sys.platform == "linux":
+                # Closing master PTY fd raises EIO on Linux (matching USB-UART unplug) and wakes read with EOF.
+                # On macOS (kqueue), closing master PTY returns 0-byte reads which pyserial-asyncio-fast ignores.
+                pending_read = asyncio.create_task(tapped.read(8, timeout=2.0))
+                await asyncio.sleep(0.01)
+                os.close(master_fd)
+                assert await pending_read == b""
 
         assert tx_log == [b"\x55\x55"]
         assert b"".join(rx_log) == b"\x00\xccOK"
@@ -239,11 +241,14 @@ async def test_serial_transport_real_pty_duplex_tap_and_eof() -> None:
 async def test_serial_transport_close_awaits_connection_lost_without_leaked_tasks() -> None:
     loop = asyncio.get_running_loop()
 
-    with pty_pair() as (_master_fd, slave_path):
+    with pty_pair() as (master_fd, slave_path):
+        os.set_blocking(master_fd, False)
         transport = SerialTransport(slave_path, baudrate=115200, initial_dtr=None, initial_rts=None)
         async with transport:
             await transport.write(b"\xfe\x00\x21\x01\x20")
             await transport.drain()
+            with contextlib.suppress(BlockingIOError, OSError):
+                os.read(master_fd, 64)
 
         # Closing while the remote end is still open must await connection_lost with zero pending tasks
         pending = [t for t in asyncio.all_tasks(loop) if t is not asyncio.current_task(loop) and not t.done()]
@@ -270,8 +275,8 @@ async def test_serial_transport_baud_lines_initial_state_and_open_error() -> Non
 
         transport = SerialTransport(slave_path, baudrate=115200, initial_dtr=None, initial_rts=None)
         async with transport:
-            await transport.set_baudrate(460800)
-            assert transport.baudrate == 460800
+            await transport.set_baudrate(230400)
+            assert transport.baudrate == 230400
             with pytest.raises(TransportError, match="Failed to set serial control lines"):
                 await transport.set_lines(dtr=True, rts=False)
 

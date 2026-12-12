@@ -222,6 +222,7 @@ async def test_slzb_os_reset_reconnects_tcp_transport_after_server_drop() -> Non
     """When SLZB-OS drops the raw TCP socket during ZB_BSL, TcpTransport transparently reconnects."""
     conn_count = 0
     first_writer: asyncio.StreamWriter | None = None
+    first_connected = asyncio.Event()
     second_received = bytearray()
 
     async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -229,6 +230,7 @@ async def test_slzb_os_reset_reconnects_tcp_transport_after_server_drop() -> Non
         conn_count += 1
         if conn_count == 1:
             first_writer = writer
+            first_connected.set()
             # Keep first connection open until HTTP ZB_BSL triggers a drop.
             await reader.read(16)
             return
@@ -246,6 +248,8 @@ async def test_slzb_os_reset_reconnects_tcp_transport_after_server_drop() -> Non
         async def _send_request(self, request: SlzbHttpRequest) -> tuple[int, bytes]:
             del request
             # Simulate SLZB-OS dropping the raw :6638 TCP connection during ZB_BSL.
+            async with asyncio.timeout(2.0):
+                await first_connected.wait()
             if first_writer is not None:
                 first_writer.close()
                 await first_writer.wait_closed()
@@ -390,12 +394,14 @@ async def test_wire_tap_wrapped_tcp_transport_reconnects_on_slzb_os_reset() -> N
     """TCP reconnect works transparently when TcpTransport is wrapped in WireTapTransport."""
     conn_count = 0
     first_writer: asyncio.StreamWriter | None = None
+    first_connected = asyncio.Event()
 
     async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         nonlocal conn_count, first_writer
         conn_count += 1
         if conn_count == 1:
             first_writer = writer
+            first_connected.set()
             await reader.read(16)
             return
         data = await reader.readexactly(4)
@@ -411,6 +417,8 @@ async def test_wire_tap_wrapped_tcp_transport_reconnects_on_slzb_os_reset() -> N
     class _DroppingSlzbOsReset(SlzbOsReset):
         async def _send_request(self, request: SlzbHttpRequest) -> tuple[int, bytes]:
             del request
+            async with asyncio.timeout(2.0):
+                await first_connected.wait()
             if first_writer is not None:
                 first_writer.close()
                 await first_writer.wait_closed()
