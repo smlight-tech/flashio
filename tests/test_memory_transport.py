@@ -48,7 +48,11 @@ async def test_memory_transport_duplex_and_scripted_reply() -> None:
 
 async def test_memory_transport_serial_control_recording() -> None:
     async with MemoryTransport(baudrate=115200) as transport:
+        transport.feed_rx(b"stale-pre-baud-bytes")
         await transport.set_baudrate(500000)
+        with pytest.raises(TimeoutError):
+            await transport.read(1, timeout=0.01)
+
         await transport.set_baudrate(921600)
         await transport.set_lines(dtr=True)
         await transport.set_lines(dtr=False, rts=True)
