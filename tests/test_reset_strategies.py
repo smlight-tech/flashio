@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import asyncio
-import builtins
 import errno
 import sys
 import types
@@ -24,14 +23,15 @@ from flashio import (
     SMHUB_USER_PROFILE,
     BoardProfile,
     BootloaderEntryError,
-    Bsl2ResetStrategy,
-    Cp210xGpioResetStrategy,
-    DtrRtsResetStrategy,
-    GpiodResetStrategy,
+    Bsl2Reset,
+    Cp210xReset,
+    DtrRtsReset,
+    EspUsbJtagReset,
+    GpiodPatternReset,
+    GpiodReset,
     GpioPattern,
     GpioStep,
     MemoryTransport,
-    NamedGpiodResetStrategy,
     ResetStrategy,
     TcpTransport,
     TransportError,
@@ -85,7 +85,7 @@ async def test_dtr_rts_reset_interleaved_ordering_all_modes(monkeypatch: pytest.
     events.clear()
     async with _RecordingSerialTransport(events) as tx:
         tx.feed_rx(b"stale-boot-garbage")
-        strategy = DtrRtsResetStrategy(reset_delay_s=0.05, hold_delay_s=0.2, settle_delay_s=0.1)
+        strategy = DtrRtsReset(reset_delay_s=0.05, hold_delay_s=0.2, settle_delay_s=0.1)
         await strategy.invoke(tx)
         assert events == [
             ("set_lines", True, True),
@@ -102,7 +102,7 @@ async def test_dtr_rts_reset_interleaved_ordering_all_modes(monkeypatch: pytest.
     # Active-high BSL: DTR=False asserts BSL, DTR=True releases.
     events.clear()
     async with _RecordingSerialTransport(events) as tx:
-        strategy = DtrRtsResetStrategy(
+        strategy = DtrRtsReset(
             dtr_active_high=True,
             reset_delay_s=0.05,
             hold_delay_s=0.2,
@@ -122,7 +122,7 @@ async def test_dtr_rts_reset_interleaved_ordering_all_modes(monkeypatch: pytest.
     # Inverted pins: RTS=BSL, DTR=RESET.
     events.clear()
     async with _RecordingSerialTransport(events) as tx:
-        strategy = DtrRtsResetStrategy(
+        strategy = DtrRtsReset(
             inverted=True,
             reset_delay_s=0.05,
             hold_delay_s=0.2,
@@ -151,7 +151,7 @@ async def test_bsl2_flip_flop_reset_interleaved_ordering(monkeypatch: pytest.Mon
     events.clear()
     async with _RecordingSerialTransport(events) as tx:
         tx.feed_rx(b"junk")
-        strategy = Bsl2ResetStrategy(pre_delay_s=0.1, hold_delay_s=0.2, settle_delay_s=0.1)
+        strategy = Bsl2Reset(pre_delay_s=0.1, hold_delay_s=0.2, settle_delay_s=0.1)
         await strategy.invoke(tx)
         assert events == [
             ("set_lines", False, True),
@@ -167,7 +167,7 @@ async def test_bsl2_flip_flop_reset_interleaved_ordering(monkeypatch: pytest.Mon
 
     events.clear()
     async with _RecordingSerialTransport(events) as tx:
-        strategy = Bsl2ResetStrategy(inverted=True, pre_delay_s=0.1, hold_delay_s=0.2, settle_delay_s=0.1)
+        strategy = Bsl2Reset(inverted=True, pre_delay_s=0.1, hold_delay_s=0.2, settle_delay_s=0.1)
         await strategy.invoke(tx)
         assert events == [
             ("set_lines", True, False),
@@ -181,27 +181,27 @@ async def test_bsl2_flip_flop_reset_interleaved_ordering(monkeypatch: pytest.Mon
 
 
 async def test_dtr_rts_and_bsl2_mid_sequence_errors_map_to_bootloader_entry_error() -> None:
-    assert DtrRtsResetStrategy().reset_delay_s == 0.05
+    assert DtrRtsReset().reset_delay_s == 0.05
 
     for exc in (TransportError("line write failed"), OSError("TIOCMSET failed")):
         events: list[tuple[Any, ...]] = []
         async with _RecordingSerialTransport(events, fail_on_call=2, fail_exc=exc) as tx:
             with pytest.raises(BootloaderEntryError, match="DTR/RTS bootloader reset failed"):
-                await DtrRtsResetStrategy(reset_delay_s=0.0, hold_delay_s=0.0, settle_delay_s=0.0).invoke(tx)
+                await DtrRtsReset(reset_delay_s=0.0, hold_delay_s=0.0, settle_delay_s=0.0).invoke(tx)
             # finally block releases BSL and RESET lines after mid-sequence error.
             assert events[-1] == ("set_lines", False, False)
 
         events = []
         async with _RecordingSerialTransport(events, fail_on_call=2, fail_exc=exc) as tx:
             with pytest.raises(BootloaderEntryError, match="BSL2 flip-flop bootloader reset failed"):
-                await Bsl2ResetStrategy(pre_delay_s=0.0, hold_delay_s=0.0, settle_delay_s=0.0).invoke(tx)
+                await Bsl2Reset(pre_delay_s=0.0, hold_delay_s=0.0, settle_delay_s=0.0).invoke(tx)
             assert events[-1] == ("set_lines", False, False)
 
 
 async def test_dtr_rts_and_bsl2_cancellation_releases_lines() -> None:
     events: list[tuple[Any, ...]] = []
     async with _RecordingSerialTransport(events) as tx:
-        strategy = DtrRtsResetStrategy(reset_delay_s=10.0, hold_delay_s=0.0, settle_delay_s=0.0)
+        strategy = DtrRtsReset(reset_delay_s=10.0, hold_delay_s=0.0, settle_delay_s=0.0)
         task = asyncio.create_task(strategy.invoke(tx))
         await asyncio.sleep(0)
         task.cancel()
@@ -211,7 +211,7 @@ async def test_dtr_rts_and_bsl2_cancellation_releases_lines() -> None:
 
     events.clear()
     async with _RecordingSerialTransport(events) as tx:
-        task = asyncio.create_task(Bsl2ResetStrategy(pre_delay_s=10.0, hold_delay_s=0.0, settle_delay_s=0.0).invoke(tx))
+        task = asyncio.create_task(Bsl2Reset(pre_delay_s=10.0, hold_delay_s=0.0, settle_delay_s=0.0).invoke(tx))
         await asyncio.sleep(0)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -222,14 +222,14 @@ async def test_dtr_rts_and_bsl2_cancellation_releases_lines() -> None:
 async def test_dtr_rts_and_bsl2_reject_non_serial_transport_and_bad_delays() -> None:
     tcp = TcpTransport("127.0.0.1", 6638)
     with pytest.raises(BootloaderEntryError, match="SerialControl"):
-        await DtrRtsResetStrategy(hold_delay_s=0.0, settle_delay_s=0.0).invoke(tcp)
+        await DtrRtsReset(hold_delay_s=0.0, settle_delay_s=0.0).invoke(tcp)
     with pytest.raises(BootloaderEntryError, match="SerialControl"):
-        await Bsl2ResetStrategy(pre_delay_s=0.0, hold_delay_s=0.0, settle_delay_s=0.0).invoke(tcp)
+        await Bsl2Reset(pre_delay_s=0.0, hold_delay_s=0.0, settle_delay_s=0.0).invoke(tcp)
 
     with pytest.raises(ValueError, match="hold_delay_s"):
-        DtrRtsResetStrategy(hold_delay_s=-0.1)
+        DtrRtsReset(hold_delay_s=-0.1)
     with pytest.raises(ValueError, match="pre_delay_s"):
-        Bsl2ResetStrategy(pre_delay_s=True)
+        Bsl2Reset(pre_delay_s=True)
 
 
 def _make_fake_gpiod(recorded: dict[str, Any], *, fail_os_error: bool = False) -> types.ModuleType:
@@ -279,7 +279,7 @@ async def test_gpiod_reset_strategy_executes_patterns_and_steps(monkeypatch: pyt
         GpioStep(line=11, value=True, delay_s=0.0),
         GpioStep(line=12, value=True, delay_s=0.0),
     )
-    strategy = GpiodResetStrategy("gpiochip2", steps, consumer="test-flashio", settle_delay_s=0.0)
+    strategy = GpiodPatternReset("gpiochip2", steps, consumer="test-flashio", settle_delay_s=0.0)
 
     async with MemoryTransport() as tx:
         tx.feed_rx(b"noise")
@@ -300,37 +300,28 @@ async def test_gpiod_reset_strategy_executes_patterns_and_steps(monkeypatch: pyt
 
 async def test_gpiod_reset_strategy_errors_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     # Missing gpiod dependency -> BootloaderEntryError.
-    real_import = builtins.__import__
-
-    def _block_gpiod(name: str, *args: Any, **kwargs: Any) -> Any:
-        if name == "gpiod":
-            raise ModuleNotFoundError("No module named 'gpiod'")
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.delitem(sys.modules, "gpiod", raising=False)
-    monkeypatch.setattr(builtins, "__import__", _block_gpiod)
+    monkeypatch.setitem(sys.modules, "gpiod", None)
     async with MemoryTransport() as tx:
         with pytest.raises(BootloaderEntryError, match="flashio\\[gpio\\]"):
-            await GpiodResetStrategy("/dev/gpiochip1", [GpioStep(11, True)], settle_delay_s=0.0).invoke(tx)
+            await GpiodPatternReset("/dev/gpiochip1", [GpioStep(11, True)], settle_delay_s=0.0).invoke(tx)
 
     # gpiod v1 (lacking request_lines) -> BootloaderEntryError.
-    monkeypatch.setattr(builtins, "__import__", real_import)
     monkeypatch.setitem(sys.modules, "gpiod", types.ModuleType("gpiod"))
     async with MemoryTransport() as tx:
         with pytest.raises(BootloaderEntryError, match="gpiod v2"):
-            await GpiodResetStrategy("/dev/gpiochip1", [GpioStep(11, True)], settle_delay_s=0.0).invoke(tx)
+            await GpiodPatternReset("/dev/gpiochip1", [GpioStep(11, True)], settle_delay_s=0.0).invoke(tx)
 
     # OSError from gpiod -> BootloaderEntryError.
     monkeypatch.setitem(sys.modules, "gpiod", _make_fake_gpiod({}, fail_os_error=True))
     async with MemoryTransport() as tx:
         with pytest.raises(BootloaderEntryError, match="/dev/gpiochip9"):
-            await GpiodResetStrategy("/dev/gpiochip9", [GpioStep(11, True)], settle_delay_s=0.0).invoke(tx)
+            await GpiodPatternReset("/dev/gpiochip9", [GpioStep(11, True)], settle_delay_s=0.0).invoke(tx)
 
     # Inter-step delays are driven by cancellable asyncio.sleep and release the GPIO request on cancel.
     cancel_recorded: dict[str, Any] = {}
     monkeypatch.setitem(sys.modules, "gpiod", _make_fake_gpiod(cancel_recorded))
     async with MemoryTransport() as tx:
-        strategy = GpiodResetStrategy(
+        strategy = GpiodPatternReset(
             "gpiochip2",
             [
                 GpioPattern(pins={11: True, 12: True}, delay_s=10.0),
@@ -349,11 +340,11 @@ async def test_gpiod_reset_strategy_errors_and_validation(monkeypatch: pytest.Mo
 
     # Constructor validation.
     with pytest.raises(ValueError, match="non-empty"):
-        GpiodResetStrategy("", [GpioStep(11, True)])
+        GpiodPatternReset("", [GpioStep(11, True)])
     with pytest.raises(ValueError, match="at least one"):
-        GpiodResetStrategy("gpiochip0", [])
+        GpiodPatternReset("gpiochip0", [])
     with pytest.raises(ValueError, match="explicit initial states"):
-        GpiodResetStrategy("gpiochip0", [GpioStep(11, True), GpioStep(12, True)])
+        GpiodPatternReset("gpiochip0", [GpioStep(11, True), GpioStep(12, True)])
     with pytest.raises(ValueError, match="GPIO line"):
         GpioStep(-1, True)
     with pytest.raises(ValueError, match="non-empty"):
@@ -484,7 +475,7 @@ async def test_cp210x_gpio_reset_isolates_target_stick_among_multiple(
 
     # 1. Explicit by-id port isolates gpiochip4 (stick 2), never touching gpiochip3.
     fast_pattern = tuple(GpioPattern(pins=step.pins, delay_s=0.0) for step in SLZB07_GPIO_PATTERN)
-    strategy = Cp210xGpioResetStrategy(
+    strategy = Cp210xReset(
         port=by_id["ttyUSB1"],
         steps=fast_pattern,
         settle_delay_s=0.0,
@@ -527,7 +518,7 @@ async def test_cp210x_gpio_reset_isolates_target_stick_among_multiple(
             super().__init__()
             self.url = url
 
-    auto_strategy = Cp210xGpioResetStrategy(
+    auto_strategy = Cp210xReset(
         steps=fast_pattern,
         settle_delay_s=0.0,
         sysfs_root=sysfs,
@@ -573,7 +564,7 @@ async def test_cp210x_gpio_reset_label_fallback_and_errors(
     assert find_gpiochip_for_serial_port(by_id["ttyUSB0"], sysfs_root=sysfs, dev_root=dev) == str(dev / "gpiochip3")
 
     fast_pattern = tuple(GpioPattern(pins=step.pins, delay_s=0.0) for step in SLZB07_GPIO_PATTERN)
-    strategy = Cp210xGpioResetStrategy(
+    strategy = Cp210xReset(
         steps=fast_pattern,
         settle_delay_s=0.0,
         sysfs_root=sysfs,
@@ -590,7 +581,7 @@ async def test_cp210x_gpio_reset_label_fallback_and_errors(
         "gpiod",
         _make_fake_gpiod_with_chips(recorded_explicit, {str(dev / "gpiochip3"): "cp210x"}),
     )
-    explicit = Cp210xGpioResetStrategy(
+    explicit = Cp210xReset(
         chip=str(dev / "gpiochip3"),
         steps=fast_pattern,
         settle_delay_s=0.0,
@@ -605,7 +596,7 @@ async def test_cp210x_gpio_reset_label_fallback_and_errors(
         "gpiod",
         _make_fake_gpiod_with_chips({}, {str(dev / "gpiochip3"): "ftdi"}),
     )
-    mismatch = Cp210xGpioResetStrategy(
+    mismatch = Cp210xReset(
         port=by_id["ttyUSB0"],
         steps=fast_pattern,
         settle_delay_s=0.0,
@@ -625,15 +616,15 @@ async def test_cp210x_gpio_reset_label_fallback_and_errors(
         find_gpiochip_for_serial_port("/dev/ttyUSB99", sysfs_root=sysfs, dev_root=dev)
 
     # slzb07() factory and constructor validation.
-    slzb07 = Cp210xGpioResetStrategy.slzb07(port="/dev/ttyUSB0")
+    slzb07 = Cp210xReset.slzb07(port="/dev/ttyUSB0")
     assert slzb07.steps == SLZB07_GPIO_PATTERN
     assert slzb07.port == "/dev/ttyUSB0"
     with pytest.raises(ValueError, match="non-empty"):
-        Cp210xGpioResetStrategy(chip="")
+        Cp210xReset(chip="")
     with pytest.raises(ValueError, match="non-empty"):
-        Cp210xGpioResetStrategy(port="")
+        Cp210xReset(port="")
     with pytest.raises(ValueError, match="non-empty"):
-        Cp210xGpioResetStrategy(chip_label="")
+        Cp210xReset(chip_label="")
     with pytest.raises(ValueError, match="non-empty"):
         find_gpiochip_by_label("")
     with pytest.raises(BootloaderEntryError, match="non-empty"):
@@ -741,7 +732,7 @@ async def test_smhub_board_profiles_and_named_gpiod_reset(
 
     # 1. Default by_name=True resolves dynamically across kernel chip numbering.
     strategy = profile.reset_strategy(by_name=True, step_delay_s=0.0, settle_delay_s=0.0, dev_root=dev)
-    assert isinstance(strategy, NamedGpiodResetStrategy)
+    assert isinstance(strategy, GpiodReset)
     assert isinstance(strategy, ResetStrategy)
     async with MemoryTransport() as tx:
         await strategy.invoke(tx)
@@ -760,7 +751,7 @@ async def test_smhub_board_profiles_and_named_gpiod_reset(
     recorded_direct: dict[str, Any] = {}
     monkeypatch.setitem(sys.modules, "gpiod", _make_fake_gpiod_with_named_lines(recorded_direct, {}))
     direct = profile.reset_strategy(by_name=False, step_delay_s=0.0, settle_delay_s=0.0)
-    assert isinstance(direct, GpiodResetStrategy)
+    assert isinstance(direct, GpiodPatternReset)
     async with MemoryTransport() as tx:
         await direct.invoke(tx)
     assert recorded_direct["path"] == f"/dev/{expected_chip}"
@@ -813,7 +804,7 @@ async def test_named_gpiod_reset_handles_kernel_chip_shift_and_errors(
     with pytest.raises(ValueError, match="non-empty"):
         find_gpio_lines_by_name(("",))
     with pytest.raises(ValueError, match="distinct"):
-        NamedGpiodResetStrategy("cc_rst", "cc_rst")
+        GpiodReset("cc_rst", "cc_rst")
     with pytest.raises(ValueError, match="distinct"):
         BoardProfile("bad", "/dev/ttyS1", None, "/dev/gpiochip2", 11, 11, "a", "b")
 
@@ -1141,3 +1132,66 @@ async def test_gpiod_multi_chip_reset_resolution_and_validation_errors(
         GpiodMultiChipReset("efr32_rst", "efr32_flsh", step_delay_s=-0.1)
     with pytest.raises(ValueError, match="settle_delay_s"):
         GpiodMultiChipReset("efr32_rst", "efr32_flsh", settle_delay_s=-0.1)
+
+
+async def test_esp_usb_jtag_reset_strategy_sequence_and_app_reset(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[tuple[Any, ...]] = []
+
+    async def _fake_sleep(delay: float) -> None:
+        events.append(("sleep", delay))
+
+    monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
+
+    strategy = EspUsbJtagReset(
+        idle_delay_s=0.1,
+        strap_delay_s=0.08,
+        reset_delay_s=0.05,
+        settle_delay_s=0.02,
+    )
+    assert isinstance(strategy, ResetStrategy)
+    assert strategy.name == "esp_usb_jtag"
+
+    async with _RecordingSerialTransport(events) as tx:
+        await strategy.invoke(tx)
+        assert events == [
+            ("set_lines", False, False),
+            ("sleep", 0.1),
+            ("set_lines", True, False),
+            ("sleep", 0.08),
+            ("set_lines", None, True),
+            ("set_lines", False, True),
+            ("sleep", 0.05),
+            ("set_lines", False, False),
+            ("sleep", 0.02),
+            ("clear_rx",),
+        ]
+
+    # reset_to_app tolerates BrokenPipeError on RTS release (USB peripheral reset).
+    events.clear()
+
+    class _EpipeOnReleaseTransport(_RecordingSerialTransport):
+        async def set_lines(self, *, dtr: bool | None = None, rts: bool | None = None) -> None:
+            await super().set_lines(dtr=dtr, rts=rts)
+            if rts is False:
+                raise BrokenPipeError("USB peripheral reset")
+
+    tx_app = _EpipeOnReleaseTransport(events)
+    await tx_app.open()
+    try:
+        await strategy.reset_to_app(tx_app)
+    finally:
+        await tx_app.close(clear_lines=False)
+
+    assert events == [
+        ("set_lines", False, True),
+        ("sleep", 0.05),
+        ("set_lines", False, False),
+        ("sleep", 0.02),
+    ]
+
+    # Rejects non-SerialControl transports cleanly.
+    tcp = TcpTransport("127.0.0.1", 6638)
+    with pytest.raises(BootloaderEntryError, match="SerialControl"):
+        await strategy.invoke(tcp)
+    with pytest.raises(BootloaderEntryError, match="SerialControl"):
+        await strategy.reset_to_app(tcp)

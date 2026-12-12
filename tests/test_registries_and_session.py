@@ -18,7 +18,7 @@ from flashio import (
     BackendRegistry,
     BootloaderEntryError,
     ByteTransport,
-    CallbackResetStrategy,
+    CallbackReset,
     FirmwareImage,
     FlashSession,
     ImageValidationError,
@@ -202,7 +202,7 @@ async def test_flash_session_end_to_end_with_callback_reset() -> None:
     async with MemoryTransport(on_write=lambda tx: b"OK" if tx == b"SYNC" else None) as transport:
         session = FlashSession(
             transport,
-            reset=CallbackResetStrategy(invoke_hook, name="lab_hook"),
+            reset=CallbackReset(invoke_hook, name="lab_hook"),
             probes=ProbeRegistry(),
             backends=backends,
         )
@@ -271,7 +271,7 @@ async def test_flash_session_validation_stops_before_erase_and_error_propagation
     async with MemoryTransport(on_write=lambda tx: b"OK" if tx == b"SYNC" else None) as transport:
         session_entry_err = FlashSession(
             transport,
-            reset=CallbackResetStrategy(failing_hook),
+            reset=CallbackReset(failing_hook),
             probes=ProbeRegistry(),
             backends=err_backends,
         )
@@ -313,7 +313,7 @@ async def test_flash_session_auto_fallback_to_app_probe_and_byte_transport_probi
     async with MemoryTransport(baudrate=115200, on_write=on_write) as transport:
         session = FlashSession(
             transport,
-            reset=CallbackResetStrategy(ineffective_reset),
+            reset=CallbackReset(ineffective_reset),
             probes=probes,
             backends=backends,
         )
@@ -511,7 +511,7 @@ async def test_flash_session_profile_wiring_alias_mismatch_and_recovery_reset() 
     async with MemoryTransport() as transport:
         session = FlashSession(
             transport,
-            reset=CallbackResetStrategy(_track_reset),
+            reset=CallbackReset(_track_reset),
             probes=ProbeRegistry(),
             backends=BackendRegistry.with_defaults(load_plugins=False),
         )
@@ -581,7 +581,7 @@ async def test_registries_entry_points_len_immutability_and_sweep_restore(
         fallback_backends.register(_DummyBackend())
         auto_session = FlashSession(
             transport,
-            reset=CallbackResetStrategy(_failing_reset),
+            reset=CallbackReset(_failing_reset),
             probes=fallback_probes,
             backends=fallback_backends,
         )
@@ -731,7 +731,7 @@ async def test_flash_session_auto_mode_does_not_repeat_app_probe_sweep() -> None
     async with MemoryTransport(baudrate=115200, on_write=lambda tx: b"NO" if tx == b"SYNC" else None) as transport:
         session = FlashSession(
             transport,
-            reset=CallbackResetStrategy(_failing_reset),
+            reset=CallbackReset(_failing_reset),
             probes=probes,
             backends=backends,
         )

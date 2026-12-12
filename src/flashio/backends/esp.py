@@ -32,6 +32,7 @@ from wirespec.esp import (
     SlipDeframer,
     SlipFrameError,
     decode_esp_response,
+    decode_security_info,
     decode_spi_flash_md5,
     encode_change_baudrate_payload,
     encode_erase_region_payload,
@@ -52,6 +53,7 @@ from wirespec.esp import (
     encode_spi_set_params_payload,
     encode_sync_payload,
     encode_write_reg_payload,
+    esp_chip_by_id,
     inspect_esp_full_image,
     slip_encode,
     verify_esp_image,
@@ -416,6 +418,31 @@ class EspBackend:
     async def _detect_chip(self, transport: ByteTransport, state: _EspLinkState) -> tuple[EspChipSpec, int]:
         magic = await self.read_reg(transport, CHIP_DETECT_MAGIC_REG_ADDR)
         chip = ESP_CHIP_BY_MAGIC.get(magic)
+        if chip is None and magic == 0:
+            # Newer Espressif ROMs return 0x00000000 for CHIP_DETECT_MAGIC_REG_ADDR
+            # and expose the canonical chip_id via GET_SECURITY_INFO (0x14).
+            try:
+                sec_resp = await self._command(
+                    transport,
+                    EspCommand.GET_SECURITY_INFO,
+                    b"",
+                    error_cls=BootloaderEntryError,
+                )
+                sec_info = decode_security_info(sec_resp)
+            except (BootloaderEntryError, EspBootloaderError) as err:
+                raise BootloaderEntryError(
+                    f"Unknown ESP chip detect magic 0x{magic:08X} and GET_SECURITY_INFO failed: {err}"
+                ) from err
+            if sec_info.chip_id is None:
+                raise BootloaderEntryError(
+                    f"Unknown ESP chip detect magic 0x{magic:08X} and GET_SECURITY_INFO omitted chip_id"
+                )
+            try:
+                chip = esp_chip_by_id(sec_info.chip_id)
+            except (KeyError, EspSpecError) as err:
+                raise BootloaderEntryError(
+                    f"Unsupported ESP chip_id 0x{sec_info.chip_id:04X} from GET_SECURITY_INFO (magic=0x{magic:08X})"
+                ) from err
         if chip is None:
             raise BootloaderEntryError(f"Unknown ESP chip detect magic 0x{magic:08X}")
         state.chip = chip

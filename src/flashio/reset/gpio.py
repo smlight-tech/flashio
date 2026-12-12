@@ -25,12 +25,12 @@ from flashio.transport.base import ByteTransport
 __all__ = [
     "SLZB07_GPIO_PATTERN",
     "SLZB07_RESET_PATTERN",
-    "Cp210xGpioResetStrategy",
+    "Cp210xReset",
     "GpioPattern",
     "GpioStep",
     "GpiodMultiChipReset",
-    "GpiodResetStrategy",
-    "NamedGpiodResetStrategy",
+    "GpiodPatternReset",
+    "GpiodReset",
     "find_gpio_line_by_name",
     "find_gpio_lines_by_name",
     "find_gpiochip_by_label",
@@ -73,7 +73,7 @@ class GpioPattern:
 
 def _normalize_steps(steps: Sequence[GpioStep | GpioPattern]) -> tuple[GpioPattern, ...]:
     if not steps:
-        raise ValueError("GpiodResetStrategy requires at least one GPIO step")
+        raise ValueError("GpiodPatternReset requires at least one GPIO step")
     normalized: list[GpioPattern] = []
     for step in steps:
         if isinstance(step, GpioStep):
@@ -384,7 +384,7 @@ async def _execute_gpiod_patterns(
         raise BootloaderEntryError(f"GPIO bootloader reset on {chip_path!r} failed: {err}") from err
 
 
-class GpiodResetStrategy:
+class GpiodPatternReset:
     """Linux ``gpiod`` v2 GPIO pattern bootloader entry strategy."""
 
     name: str = "gpiod"
@@ -421,7 +421,7 @@ class GpiodResetStrategy:
         )
 
 
-class Cp210xGpioResetStrategy:
+class Cp210xReset:
     """CP2102N/CP210x USB-to-UART GPIO bootloader reset strategy (e.g. SLZB-07x).
 
     Resolves the exact Linux ``/dev/gpiochipN`` belonging to the USB interface of
@@ -474,7 +474,7 @@ class Cp210xGpioResetStrategy:
         chip: str | None = None,
         settle_delay_s: float = 0.1,
         dll_path: str | os.PathLike[str] | None = None,
-    ) -> Cp210xGpioResetStrategy:
+    ) -> Cp210xReset:
         """Return a CP2102N GPIO reset strategy configured for SLZB-07x sticks."""
         return cls(
             port=port,
@@ -533,7 +533,7 @@ class Cp210xGpioResetStrategy:
         )
 
 
-class NamedGpiodResetStrategy:
+class GpiodReset:
     """Linux ``gpiod`` v2 active-low bootloader reset resolved by DTS line names.
 
     Resolves *reset_line_name* and *boot_line_name* (e.g. ``"cc_rst"`` and

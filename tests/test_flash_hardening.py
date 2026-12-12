@@ -22,7 +22,7 @@ from flashio import (
     AppInfo,
     BackendRegistry,
     BootloaderEntryError,
-    Cp210xGpioResetStrategy,
+    Cp210xReset,
     EraseMode,
     FirmwareImage,
     FlashSession,
@@ -31,7 +31,7 @@ from flashio import (
     ProbeRegistry,
     SblBackend,
     SerialTransport,
-    SlzbOsResetStrategy,
+    SlzbOsReset,
     Stage,
     TargetInfo,
     TcpTransport,
@@ -236,7 +236,7 @@ async def test_slzb_os_reset_reconnects_tcp_transport_after_server_drop() -> Non
     server = await asyncio.start_server(_handle_client, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
 
-    class _DroppingSlzbOsReset(SlzbOsResetStrategy):
+    class _DroppingSlzbOsReset(SlzbOsReset):
         async def _send_request(self, request: SlzbHttpRequest) -> tuple[int, bytes]:
             del request
             # Simulate SLZB-OS dropping the raw :6638 TCP connection during ZB_BSL.
@@ -376,7 +376,7 @@ def test_slzb07_reset_pattern_pulses_nrst_with_nboot_high() -> None:
     assert dict(SLZB07_RESET_PATTERN[2].pins) == {4: True, 5: True}
     assert SLZB07_RESET_PATTERN[2].delay_s == 0.0
 
-    strat = Cp210xGpioResetStrategy(chip="/dev/gpiochip0", steps=SLZB07_RESET_PATTERN)
+    strat = Cp210xReset(chip="/dev/gpiochip0", steps=SLZB07_RESET_PATTERN)
     assert strat.name == "cp210x_gpio"
 
 
@@ -402,7 +402,7 @@ async def test_wire_tap_wrapped_tcp_transport_reconnects_on_slzb_os_reset() -> N
     server = await asyncio.start_server(_handle_client, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
 
-    class _DroppingSlzbOsReset(SlzbOsResetStrategy):
+    class _DroppingSlzbOsReset(SlzbOsReset):
         async def _send_request(self, request: SlzbHttpRequest) -> tuple[int, bytes]:
             del request
             if first_writer is not None:

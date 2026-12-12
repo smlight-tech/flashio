@@ -26,7 +26,7 @@ from flashio.firmware import FirmwareImage
 from flashio.probes._sweep import probe_with_sweep
 from flashio.probes.base import AppProbe, ProbeRegistry
 from flashio.profiles import ProfileRegistry
-from flashio.reset.base import NoopResetStrategy, ResetStrategy
+from flashio.reset.base import NoopReset, ResetStrategy
 from flashio.transport.base import ByteTransport, SerialControl
 from flashio.transport.tcp import unwrap_tcp_transport
 
@@ -60,7 +60,7 @@ class FlashSession:
         profiles: ProfileRegistry | None = None,
     ) -> None:
         self.transport = transport
-        self.reset: ResetStrategy = NoopResetStrategy() if reset is None else reset
+        self.reset: ResetStrategy = NoopReset() if reset is None else reset
         self.probes = ProbeRegistry.with_defaults() if probes is None else probes
         self.backends = BackendRegistry.with_defaults() if backends is None else backends
         self.profiles = ProfileRegistry.with_defaults() if profiles is None else profiles

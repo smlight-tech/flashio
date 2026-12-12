@@ -1,7 +1,7 @@
 # Copyright (c) 2026 SMLIGHT
 # SPDX-License-Identifier: Apache-2.0
 
-"""Deterministic unit tests for EspBackend, StubImage, and EspClassicResetStrategy."""
+"""Deterministic unit tests for EspBackend, StubImage, and EspClassicReset."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ from flashio import (
     BootloaderBackend,
     BootloaderEntryError,
     EspBackend,
-    EspClassicResetStrategy,
+    EspClassicReset,
     FirmwareImage,
     FlashSession,
     FlashWriteError,
@@ -107,6 +107,7 @@ class _FakeEspTarget:
         fail_error: int = 0x05,
         corrupt_read_md5: bool = False,
         drop_reset: bool = False,
+        security_info_payload: bytes | None = None,
     ) -> None:
         self.magic = magic
         self.jedec_id = jedec_id
@@ -117,6 +118,7 @@ class _FakeEspTarget:
         self.fail_error = fail_error
         self.corrupt_read_md5 = corrupt_read_md5
         self.drop_reset = drop_reset
+        self.security_info_payload = security_info_payload
 
         self.deframer = SlipDeframer()
         self.stub_active = False
@@ -168,6 +170,11 @@ class _FakeEspTarget:
                 (addr,) = struct.unpack("<I", payload)
                 val = self.magic if addr == CHIP_DETECT_MAGIC_REG_ADDR else self._regs.get(addr, 0)
                 out.extend(_esp_resp(cmd, value=val, stub=self.stub_active))
+            elif cmd == int(EspCommand.GET_SECURITY_INFO):
+                if self.security_info_payload is None:
+                    out.extend(_esp_resp(cmd, status=1, error=0x05, stub=self.stub_active))
+                else:
+                    out.extend(_esp_resp(cmd, data=self.security_info_payload, stub=self.stub_active))
             elif cmd == int(EspCommand.WRITE_REG):
                 addr, value, _mask, _delay = struct.unpack("<IIII", payload)
                 self._regs[addr] = value
@@ -295,7 +302,7 @@ async def test_esp_classic_reset_ordering_and_cancellation() -> None:
             events.append(("clear_rx", None))
             await super().clear_rx()
 
-    strat = EspClassicResetStrategy(reset_delay_s=0.0, hold_delay_s=0.0, settle_delay_s=0.0)
+    strat = EspClassicReset(reset_delay_s=0.0, hold_delay_s=0.0, settle_delay_s=0.0)
     async with _RecordingTransport() as tx:
         await strat.invoke(tx)
         assert events == [
@@ -318,7 +325,7 @@ async def test_esp_classic_reset_ordering_and_cancellation() -> None:
             cancel_events.append((dtr, rts))
             await super().set_lines(dtr=dtr, rts=rts)
 
-    slow_strat = EspClassicResetStrategy(reset_delay_s=5.0, hold_delay_s=0.0, settle_delay_s=0.0)
+    slow_strat = EspClassicReset(reset_delay_s=5.0, hold_delay_s=0.0, settle_delay_s=0.0)
     async with _SlowTransport() as slow_tx:
         task = asyncio.create_task(slow_strat.invoke(slow_tx))
         await asyncio.sleep(0)
@@ -637,3 +644,31 @@ async def test_esp_jedec_flash_size_detection_rom_block_cap_and_erase_flash() ->
         await rom_only.connect(tx)
         with pytest.raises(FlashWriteError, match="active ESP RAM stub"):
             await rom_only.erase_flash(tx, timeout=1.0)
+
+
+async def test_esp_get_security_info_chip_id_fallback() -> None:
+    # 1. magic=0x00000000 falls back to GET_SECURITY_INFO (0x14) and resolves ESP32-S3 (chip_id=9).
+    s3_sec = struct.pack("<IB7BII", 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0)
+    sim_s3 = _FakeEspTarget(magic=0x00000000, jedec_id=0x1840EF, security_info_payload=s3_sec)
+    backend = EspBackend(sync_timeout=0.2, command_timeout=0.5)
+    async with MemoryTransport(on_write=sim_s3.feed) as tx:
+        await backend.connect(tx)
+        info = await backend.identify(tx)
+        assert info.chip_name == "ESP32-S3"
+        assert info.flash_size == 16 * 1024 * 1024
+        assert info.metadata["chip_id"] == "0x0009"
+
+    # 2. Newer/unsupported chip_id (e.g. 0x0020) reports a clear Unsupported ESP chip_id error.
+    unk_sec = bytes.fromhex("0000000000000000000014142000000000000000")
+    sim_unk = _FakeEspTarget(magic=0x00000000, security_info_payload=unk_sec)
+    async with MemoryTransport(on_write=sim_unk.feed) as tx:
+        await backend.connect(tx)
+        with pytest.raises(BootloaderEntryError, match="Unsupported ESP chip_id 0x0020"):
+            await backend.identify(tx)
+
+    # 3. magic=0x00000000 with failed GET_SECURITY_INFO raises clear BootloaderEntryError.
+    sim_fail = _FakeEspTarget(magic=0x00000000, security_info_payload=None)
+    async with MemoryTransport(on_write=sim_fail.feed) as tx:
+        await backend.connect(tx)
+        with pytest.raises(BootloaderEntryError, match="GET_SECURITY_INFO failed"):
+            await backend.identify(tx)

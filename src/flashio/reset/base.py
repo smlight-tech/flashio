@@ -12,8 +12,8 @@ from flashio.errors import BootloaderEntryError
 from flashio.transport.base import ByteTransport
 
 __all__ = [
-    "CallbackResetStrategy",
-    "NoopResetStrategy",
+    "CallbackReset",
+    "NoopReset",
     "ResetStrategy",
 ]
 
@@ -29,7 +29,7 @@ class ResetStrategy(Protocol):
         """Invoke bootloader entry on the target."""
 
 
-class NoopResetStrategy:
+class NoopReset:
     """No-op reset strategy when the target is already in bootloader mode."""
 
     name: str = "noop"
@@ -38,7 +38,7 @@ class NoopResetStrategy:
         return None
 
 
-class CallbackResetStrategy:
+class CallbackReset:
     """Delegate bootloader entry to a caller-supplied async hook.
 
     Used for out-of-band network/HTTP/RPC triggers (such as coordinator web APIs

@@ -16,8 +16,8 @@ from flashio._registry import _Registry
 from flashio._validation import require_non_negative_int, require_positive_int
 from flashio.reset.base import ResetStrategy
 from flashio.reset.gpio import (
-    GpiodResetStrategy,
-    NamedGpiodResetStrategy,
+    GpiodPatternReset,
+    GpiodReset,
     make_active_low_boot_pattern,
 )
 
@@ -80,7 +80,7 @@ class BoardProfile:
         When *by_name* is ``False``, binds directly to ``gpio_chip`` and line offsets.
         """
         if by_name:
-            return NamedGpiodResetStrategy(
+            return GpiodReset(
                 self.reset_line_name,
                 self.boot_line_name,
                 step_delay_s=step_delay_s,
@@ -88,7 +88,7 @@ class BoardProfile:
                 settle_delay_s=settle_delay_s,
                 dev_root=dev_root,
             )
-        return GpiodResetStrategy(
+        return GpiodPatternReset(
             self.gpio_chip,
             make_active_low_boot_pattern(self.reset_line, self.boot_line, step_delay_s=step_delay_s),
             consumer=consumer,

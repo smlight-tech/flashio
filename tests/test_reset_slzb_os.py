@@ -1,7 +1,7 @@
 # Copyright (c) 2026 SMLIGHT
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for stdlib HTTP SlzbOsResetStrategy backed by wirespec.slzb (v3, v2, and v1)."""
+"""Tests for stdlib HTTP SlzbOsReset backed by wirespec.slzb (v3, v2, and v1)."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from flashio import (
     MemoryTransport,
     ResetStrategy,
     SlzbOsApiVersion,
-    SlzbOsResetStrategy,
+    SlzbOsReset,
     TransportError,
 )
 
@@ -103,7 +103,7 @@ def _basic_auth_header(username: str, password: str) -> str:
 
 
 def test_protocol_conformance_properties_and_repr() -> None:
-    strategy = SlzbOsResetStrategy(
+    strategy = SlzbOsReset(
         "127.0.0.1",
         port=8080,
         chip_index=1,
@@ -121,11 +121,11 @@ def test_protocol_conformance_properties_and_repr() -> None:
     assert "127.0.0.1" in rendered
     assert "super-secret-password" not in rendered
 
-    ipv6_plain = SlzbOsResetStrategy("::1")
+    ipv6_plain = SlzbOsReset("::1")
     assert ipv6_plain.host == "::1"
     assert "[::1]" in repr(ipv6_plain)
 
-    ipv6_bracketed = SlzbOsResetStrategy("[::1]")
+    ipv6_bracketed = SlzbOsReset("[::1]")
     assert ipv6_bracketed.host == "::1"
     assert "[::1]" in repr(ipv6_bracketed)
 
@@ -146,7 +146,7 @@ async def test_v3_rest_enter_bootloader_restart_and_multi_radio() -> None:
 
     with _run_http_server(handler) as srv:
         # chip_index=0 -> /api/v3/radios/1/...
-        s0 = SlzbOsResetStrategy(srv.host, port=srv.port, api_version=SlzbOsApiVersion.V3, settle_s=0.0)
+        s0 = SlzbOsReset(srv.host, port=srv.port, api_version=SlzbOsApiVersion.V3, settle_s=0.0)
         async with MemoryTransport() as tx:
             tx.feed_rx(b"stale-bytes")
             await s0.invoke(tx)
@@ -155,7 +155,7 @@ async def test_v3_rest_enter_bootloader_restart_and_multi_radio() -> None:
             await s0.reset_to_app(tx)
 
         # chip_index=1 -> /api/v3/radios/2/...
-        s1 = SlzbOsResetStrategy(srv.host, port=srv.port, chip_index=1, api_version=SlzbOsApiVersion.V3, settle_s=0.0)
+        s1 = SlzbOsReset(srv.host, port=srv.port, chip_index=1, api_version=SlzbOsApiVersion.V3, settle_s=0.0)
         async with MemoryTransport() as tx:
             await s1.enter_bootloader(tx)
             await s1.reset_to_app(tx)
@@ -181,8 +181,8 @@ async def test_v2_api2_and_v1_legacy_explicit() -> None:
         return 404, b"not found"
 
     with _run_http_server(handler) as srv:
-        s_v2 = SlzbOsResetStrategy(srv.host, port=srv.port, chip_index=1, api_version=SlzbOsApiVersion.V2, settle_s=0.0)
-        s_v1 = SlzbOsResetStrategy(srv.host, port=srv.port, api_version=SlzbOsApiVersion.V1, settle_s=0.0)
+        s_v2 = SlzbOsReset(srv.host, port=srv.port, chip_index=1, api_version=SlzbOsApiVersion.V2, settle_s=0.0)
+        s_v1 = SlzbOsReset(srv.host, port=srv.port, api_version=SlzbOsApiVersion.V1, settle_s=0.0)
         async with MemoryTransport() as tx:
             await s_v2.enter_bootloader(tx)
             await s_v2.reset_to_app(tx)
@@ -209,7 +209,7 @@ async def test_auto_detect_v3_v2_and_v1_caching() -> None:
         return 404, b'{"error":{"code":"not_found"}}'
 
     with _run_http_server(v3_handler) as srv:
-        strategy = SlzbOsResetStrategy(srv.host, port=srv.port, chip_index=1, settle_s=0.0)
+        strategy = SlzbOsReset(srv.host, port=srv.port, chip_index=1, settle_s=0.0)
         async with MemoryTransport() as tx:
             await strategy.enter_bootloader(tx)
             await strategy.reset_to_app(tx)
@@ -231,7 +231,7 @@ async def test_auto_detect_v3_v2_and_v1_caching() -> None:
         return 404, b"not found"
 
     with _run_http_server(v2_handler) as srv:
-        strategy = SlzbOsResetStrategy(srv.host, port=srv.port, chip_index=1, settle_s=0.0)
+        strategy = SlzbOsReset(srv.host, port=srv.port, chip_index=1, settle_s=0.0)
         async with MemoryTransport() as tx:
             await strategy.enter_bootloader(tx)
         assert strategy.api_version is SlzbOsApiVersion.V2
@@ -254,7 +254,7 @@ async def test_auto_detect_v3_v2_and_v1_caching() -> None:
         return 404, b"not found"
 
     with _run_http_server(v1_handler) as srv:
-        strategy = SlzbOsResetStrategy(srv.host, port=srv.port, settle_s=0.0)
+        strategy = SlzbOsReset(srv.host, port=srv.port, settle_s=0.0)
         async with MemoryTransport() as tx:
             await strategy.enter_bootloader(tx)
         assert strategy.api_version is SlzbOsApiVersion.V1
@@ -266,7 +266,7 @@ async def test_auto_detect_v3_v2_and_v1_caching() -> None:
         ]
 
         # V1 with chip_index=1 rejected cleanly after detection.
-        s_bad_idx = SlzbOsResetStrategy(srv.host, port=srv.port, chip_index=1, settle_s=0.0)
+        s_bad_idx = SlzbOsReset(srv.host, port=srv.port, chip_index=1, settle_s=0.0)
         with pytest.raises(BootloaderEntryError, match="single-radio"):
             await s_bad_idx.detect_api_version()
 
@@ -284,11 +284,11 @@ async def test_basic_auth_and_fail_fast_on_401_403_500() -> None:
         return 404, b'{"error":{"code":"not_found"}}'
 
     with _run_http_server(auth_v3_handler) as srv:
-        ok_strategy = SlzbOsResetStrategy(srv.host, port=srv.port, username="admin", password="secret", settle_s=0.0)
+        ok_strategy = SlzbOsReset(srv.host, port=srv.port, username="admin", password="secret", settle_s=0.0)
         async with MemoryTransport() as tx:
             await ok_strategy.enter_bootloader(tx)
 
-        bad_strategy = SlzbOsResetStrategy(srv.host, port=srv.port, username="admin", password="wrong", settle_s=0.0)
+        bad_strategy = SlzbOsReset(srv.host, port=srv.port, username="admin", password="wrong", settle_s=0.0)
         async with MemoryTransport() as tx:
             with pytest.raises(BootloaderEntryError, match="auth_required"):
                 await bad_strategy.enter_bootloader(tx)
@@ -302,7 +302,7 @@ async def test_basic_auth_and_fail_fast_on_401_403_500() -> None:
         return 200, b"{}"
 
     with _run_http_server(v2_401_handler) as srv:
-        strategy = SlzbOsResetStrategy(srv.host, port=srv.port, settle_s=0.0)
+        strategy = SlzbOsReset(srv.host, port=srv.port, settle_s=0.0)
         with pytest.raises(BootloaderEntryError, match="authentication failed"):
             await strategy.detect_api_version()
         assert [r.path for r in srv.requests] == ["/api/v3/health", "/ha_info"]
@@ -312,7 +312,7 @@ async def test_basic_auth_and_fail_fast_on_401_403_500() -> None:
         return 500, b'{"error":{"code":"internal"}}'
 
     with _run_http_server(v3_500_handler) as srv:
-        strategy = SlzbOsResetStrategy(srv.host, port=srv.port, settle_s=0.0)
+        strategy = SlzbOsReset(srv.host, port=srv.port, settle_s=0.0)
         with pytest.raises(BootloaderEntryError, match="server error"):
             await strategy.detect_api_version()
         assert [r.path for r in srv.requests] == ["/api/v3/health"]
@@ -321,7 +321,7 @@ async def test_basic_auth_and_fail_fast_on_401_403_500() -> None:
 async def test_errors_timeout_oversized_and_validation() -> None:
     # Oversized response (> 64 KiB) rejected cleanly.
     with _run_http_server(lambda *_args: (200, b"x" * 70000)) as srv:
-        strategy = SlzbOsResetStrategy(srv.host, port=srv.port, api_version=SlzbOsApiVersion.V3, settle_s=0.0)
+        strategy = SlzbOsReset(srv.host, port=srv.port, api_version=SlzbOsApiVersion.V3, settle_s=0.0)
         async with MemoryTransport() as tx:
             with pytest.raises(BootloaderEntryError, match="exceeded 65536 bytes"):
                 await strategy.enter_bootloader(tx)
@@ -335,9 +335,7 @@ async def test_errors_timeout_oversized_and_validation() -> None:
 
     with _run_http_server(slow_handler) as srv:
         try:
-            strategy = SlzbOsResetStrategy(
-                srv.host, port=srv.port, api_version=SlzbOsApiVersion.V3, timeout=0.05, settle_s=0.0
-            )
+            strategy = SlzbOsReset(srv.host, port=srv.port, api_version=SlzbOsApiVersion.V3, timeout=0.05, settle_s=0.0)
             async with MemoryTransport() as tx:
                 with pytest.raises(BootloaderEntryError, match="HTTP request"):
                     await strategy.enter_bootloader(tx)
@@ -348,7 +346,7 @@ async def test_errors_timeout_oversized_and_validation() -> None:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         closed_port = int(sock.getsockname()[1])
-    strategy = SlzbOsResetStrategy("127.0.0.1", port=closed_port, api_version=SlzbOsApiVersion.V3, settle_s=0.0)
+    strategy = SlzbOsReset("127.0.0.1", port=closed_port, api_version=SlzbOsApiVersion.V3, settle_s=0.0)
     async with MemoryTransport() as tx:
         with pytest.raises(BootloaderEntryError, match="HTTP request"):
             await strategy.enter_bootloader(tx)
@@ -359,21 +357,21 @@ async def test_errors_timeout_oversized_and_validation() -> None:
             raise TransportError("rx boom")
 
     with _run_http_server(lambda *_args: (200, b'{"ok":true}')) as srv:
-        s = SlzbOsResetStrategy(srv.host, port=srv.port, api_version=SlzbOsApiVersion.V3, settle_s=0.0)
+        s = SlzbOsReset(srv.host, port=srv.port, api_version=SlzbOsApiVersion.V3, settle_s=0.0)
         async with _BrokenClearRx() as tx:
             with pytest.raises(BootloaderEntryError, match="rx boom"):
                 await s.enter_bootloader(tx)
 
     # Constructor validation.
     with pytest.raises(ValueError, match="non-empty"):
-        SlzbOsResetStrategy("")
+        SlzbOsReset("")
     with pytest.raises(ValueError, match="scheme or path"):
-        SlzbOsResetStrategy("http://127.0.0.1")
+        SlzbOsReset("http://127.0.0.1")
     with pytest.raises(ValueError, match="1 and 65535"):
-        SlzbOsResetStrategy("127.0.0.1", port=70000)
+        SlzbOsReset("127.0.0.1", port=70000)
     with pytest.raises(ValueError, match="single-radio"):
-        SlzbOsResetStrategy("127.0.0.1", chip_index=1, api_version=SlzbOsApiVersion.V1)
+        SlzbOsReset("127.0.0.1", chip_index=1, api_version=SlzbOsApiVersion.V1)
     with pytest.raises(ValueError, match="0\\.\\.2"):
-        SlzbOsResetStrategy("127.0.0.1", chip_index=3, api_version=SlzbOsApiVersion.V3)
+        SlzbOsReset("127.0.0.1", chip_index=3, api_version=SlzbOsApiVersion.V3)
     with pytest.raises(ValueError, match="password cannot be provided without username"):
-        SlzbOsResetStrategy("127.0.0.1", password="secret")
+        SlzbOsReset("127.0.0.1", password="secret")

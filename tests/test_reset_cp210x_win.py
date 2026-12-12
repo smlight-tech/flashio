@@ -16,7 +16,7 @@ import pytest
 from flashio import (
     SLZB07_GPIO_PATTERN,
     BootloaderEntryError,
-    Cp210xGpioResetStrategy,
+    Cp210xReset,
     GpioPattern,
     MemoryTransport,
     WireTapTransport,
@@ -118,7 +118,7 @@ async def test_cp210x_win_reuses_open_serial_handle_and_drives_slzb07_pattern(
             self._transport = types.SimpleNamespace(serial=types.SimpleNamespace(_port_handle=handle))
 
     fast_pattern = tuple(GpioPattern(pins=step.pins, delay_s=0.0) for step in SLZB07_GPIO_PATTERN)
-    strategy = Cp210xGpioResetStrategy(steps=fast_pattern, settle_delay_s=0.0)
+    strategy = Cp210xReset(steps=fast_pattern, settle_delay_s=0.0)
 
     inner = _FakeWinSerialTransport("COM12", 0xCAFE)
     async with WireTapTransport(inner) as tapped:
@@ -145,7 +145,7 @@ async def test_cp210x_win_opens_and_closes_com_port_with_custom_dll_path(
     _install_fake_win32(monkeypatch, recorded, create_file_handle=0xBEEF)
 
     fast_pattern = tuple(GpioPattern(pins=step.pins, delay_s=0.0) for step in SLZB07_GPIO_PATTERN)
-    strategy = Cp210xGpioResetStrategy(
+    strategy = Cp210xReset(
         port="COM12",
         steps=fast_pattern,
         settle_delay_s=0.0,
@@ -173,7 +173,7 @@ async def test_cp210x_win_opens_and_closes_com_port_with_custom_dll_path(
             super().__init__()
             self.url = url
 
-    strategy2 = Cp210xGpioResetStrategy(steps=fast_pattern, settle_delay_s=0.0)
+    strategy2 = Cp210xReset(steps=fast_pattern, settle_delay_s=0.0)
     async with _UrlOnlyTransport("COM3") as tx:
         await strategy2.invoke(tx)
     assert recorded2["opened"] == [r"\\.\COM3"]
@@ -187,20 +187,20 @@ async def test_cp210x_win_error_paths(monkeypatch: pytest.MonkeyPatch) -> None:
     _install_fake_win32(monkeypatch, {}, dll_load_error=OSError("module not found"))
     async with MemoryTransport() as tx:
         with pytest.raises(BootloaderEntryError, match="CP210xRuntime\\.dll"):
-            await Cp210xGpioResetStrategy(port="COM3", steps=fast_pattern, settle_delay_s=0.0).invoke(tx)
+            await Cp210xReset(port="COM3", steps=fast_pattern, settle_delay_s=0.0).invoke(tx)
 
     # 2. DLL missing CP210xRT_WriteLatch export -> BootloaderEntryError.
     _install_fake_win32(monkeypatch, {}, missing_export=True)
     async with MemoryTransport() as tx:
         with pytest.raises(BootloaderEntryError, match="does not export CP210xRT_WriteLatch"):
-            await Cp210xGpioResetStrategy(port="COM3", steps=fast_pattern, settle_delay_s=0.0).invoke(tx)
+            await Cp210xReset(port="COM3", steps=fast_pattern, settle_delay_s=0.0).invoke(tx)
 
     # 3. Non-zero CP210x_STATUS -> BootloaderEntryError and still closes handle.
     recorded_fail: dict[str, Any] = {}
     _install_fake_win32(monkeypatch, recorded_fail, write_status=0x03, create_file_handle=0x7777)
     async with MemoryTransport() as tx:
         with pytest.raises(BootloaderEntryError, match="CP210x_DEVICE_IO_FAILED"):
-            await Cp210xGpioResetStrategy(port="COM3", steps=fast_pattern, settle_delay_s=0.0).invoke(tx)
+            await Cp210xReset(port="COM3", steps=fast_pattern, settle_delay_s=0.0).invoke(tx)
     assert recorded_fail["closed"] == [0x7777]
 
     # 4. CreateFileW failure (INVALID_HANDLE_VALUE) -> BootloaderEntryError with Win32 error.
@@ -209,18 +209,18 @@ async def test_cp210x_win_error_paths(monkeypatch: pytest.MonkeyPatch) -> None:
     _install_fake_win32(monkeypatch, {}, create_file_handle=invalid_handle, last_error=5)
     async with MemoryTransport() as tx:
         with pytest.raises(BootloaderEntryError, match="Win32 error 5"):
-            await Cp210xGpioResetStrategy(port="COM3", steps=fast_pattern, settle_delay_s=0.0).invoke(tx)
+            await Cp210xReset(port="COM3", steps=fast_pattern, settle_delay_s=0.0).invoke(tx)
 
     # 5. Missing both open handle and COM port -> BootloaderEntryError.
     _install_fake_win32(monkeypatch, {})
     async with MemoryTransport() as tx:
         with pytest.raises(BootloaderEntryError, match="open SerialTransport handle or an explicit COM port"):
-            await Cp210xGpioResetStrategy(steps=fast_pattern, settle_delay_s=0.0).invoke(tx)
+            await Cp210xReset(steps=fast_pattern, settle_delay_s=0.0).invoke(tx)
 
     # 6. Constructor validation for empty dll_path and slzb07(dll_path=...).
     with pytest.raises(ValueError, match="non-empty"):
-        Cp210xGpioResetStrategy(dll_path="")
-    slzb07 = Cp210xGpioResetStrategy.slzb07(port="COM5", dll_path="custom.dll")
+        Cp210xReset(dll_path="")
+    slzb07 = Cp210xReset.slzb07(port="COM5", dll_path="custom.dll")
     assert slzb07.dll_path == "custom.dll"
 
     # 7. Non-Windows host without ctypes.WinDLL -> BootloaderEntryError.

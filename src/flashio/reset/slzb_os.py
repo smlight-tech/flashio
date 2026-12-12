@@ -33,7 +33,7 @@ from flashio.transport.base import ByteTransport
 from flashio.transport.tcp import unwrap_tcp_transport
 
 __all__ = [
-    "SlzbOsResetStrategy",
+    "SlzbOsReset",
 ]
 
 _MAX_RESPONSE_BYTES = 65536
@@ -80,7 +80,7 @@ def _build_basic_auth_header(username: str | None, password: str | None) -> str 
     return f"Basic {token}"
 
 
-class SlzbOsResetStrategy:
+class SlzbOsReset:
     """Out-of-band HTTP reset strategy for SMLIGHT SLZB-OS v2 and v3 coordinators.
 
     Uses Python's stdlib :mod:`http.client` (no third-party HTTP dependencies)
@@ -148,7 +148,7 @@ class SlzbOsResetStrategy:
 
     def __repr__(self) -> str:
         return (
-            f"SlzbOsResetStrategy(host={self._display_host!r}, port={self._port}, "
+            f"SlzbOsReset(host={self._display_host!r}, port={self._port}, "
             f"chip_index={self._chip_index}, api_version={self._detected_version!r})"
         )
 
