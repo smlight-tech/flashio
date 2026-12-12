@@ -14,12 +14,13 @@ from wirespec.runtime import RuntimeCap, RuntimeHeader, RuntimeMode, ZsCapsInfo
 from wirespec.sbl_f2 import CpuId
 from wirespec.slzb import SlzbOsApiVersion
 
-from . import backends, errors, events, firmware, probes, profiles, reset, runtime, session, transport
+from . import backends, errors, events, firmware, probes, profiles, reset, runtime, session, sync, transport
 from .backends import (
     BACKEND_ENTRY_POINT_GROUP,
     DEFAULT_COALESCE_GAP,
     BackendRegistry,
     BootloaderBackend,
+    EraseMode,
     EspBackend,
     GeckoBackend,
     SblBackend,
@@ -65,6 +66,7 @@ from .profiles import (
 )
 from .reset import (
     SLZB07_GPIO_PATTERN,
+    SLZB07_RESET_PATTERN,
     Bsl2ResetStrategy,
     CallbackResetStrategy,
     Cp210xGpioResetStrategy,
@@ -86,6 +88,7 @@ from .reset import (
 )
 from .runtime import RuntimeSession, RuntimeSwitchResult
 from .session import EntryMode, FlashSession
+from .sync import flash_sync
 from .transport import (
     ByteTransport,
     MemoryTransport,
@@ -98,6 +101,7 @@ from .transport import (
     Transport,
     WebSerialTransport,
     WireTapTransport,
+    transport_from_url,
     wire_tap,
 )
 
@@ -111,6 +115,7 @@ __all__ = [
     "PROBE_ENTRY_POINT_GROUP",
     "PROFILE_ENTRY_POINT_GROUP",
     "SLZB07_GPIO_PATTERN",
+    "SLZB07_RESET_PATTERN",
     "SMHUB_CC_PROFILE",
     "SMHUB_EFR_PROFILE",
     "SMHUB_PROFILES",
@@ -128,6 +133,7 @@ __all__ = [
     "CpuId",
     "DtrRtsResetStrategy",
     "EntryMode",
+    "EraseMode",
     "EspBackend",
     "EspClassicResetStrategy",
     "EzspProbe",
@@ -201,13 +207,16 @@ __all__ = [
     "find_gpiochip_by_label",
     "find_gpiochip_for_serial_port",
     "firmware",
+    "flash_sync",
     "make_active_low_boot_pattern",
     "probes",
     "profiles",
     "reset",
     "runtime",
     "session",
+    "sync",
     "transport",
+    "transport_from_url",
     "wire_tap",
     "write_eui64",
 ]

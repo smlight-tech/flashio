@@ -24,6 +24,7 @@ from flashio.transport.base import ByteTransport
 
 __all__ = [
     "SLZB07_GPIO_PATTERN",
+    "SLZB07_RESET_PATTERN",
     "Cp210xGpioResetStrategy",
     "GpioPattern",
     "GpioStep",
@@ -117,6 +118,11 @@ def make_active_low_boot_pattern(
 
 
 SLZB07_GPIO_PATTERN: tuple[GpioPattern, ...] = make_active_low_boot_pattern(4, 5, step_delay_s=0.1)
+SLZB07_RESET_PATTERN: tuple[GpioPattern, ...] = (
+    GpioPattern(pins={4: True, 5: True}, delay_s=0.05),
+    GpioPattern(pins={4: False, 5: True}, delay_s=0.1),
+    GpioPattern(pins={4: True, 5: True}, delay_s=0.0),
+)
 
 
 def find_gpio_line_by_name(

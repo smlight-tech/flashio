@@ -82,6 +82,10 @@ class FirmwareImage:
             raise ImageError(f"fill byte must be in 0..255, got {fill!r}")
         if isinstance(align, bool) or align < 1:
             raise ImageError(f"align must be a positive integer, got {align!r}")
+        if self.format == FirmwareFormat.ELF:
+            raise ImageError(
+                "Cannot extract raw flash segments from an ELF container; convert to Intel HEX or raw binary first"
+            )
 
         raw_segments: tuple[ImageSegment, ...]
         if self.sparse is not None:

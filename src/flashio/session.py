@@ -13,8 +13,14 @@ from typing import Literal, Protocol, runtime_checkable
 
 from wirespec import SiliconProfile
 
-from flashio.backends.base import BackendRegistry
-from flashio.errors import BootloaderEntryError, FlasherError, FlashWriteError, ImageValidationError
+from flashio.backends.base import BackendRegistry, EraseMode
+from flashio.errors import (
+    BootloaderEntryError,
+    FlasherError,
+    FlashWriteError,
+    ImageValidationError,
+    TransportError,
+)
 from flashio.events import AppInfo, FlashResult, ProbeResult, ProgressCallback, ProgressEvent, Stage
 from flashio.firmware import FirmwareImage
 from flashio.probes._sweep import probe_with_sweep
@@ -22,14 +28,17 @@ from flashio.probes.base import AppProbe, ProbeRegistry
 from flashio.profiles import ProfileRegistry
 from flashio.reset.base import NoopResetStrategy, ResetStrategy
 from flashio.transport.base import ByteTransport, SerialControl
+from flashio.transport.tcp import TcpTransport
 
 __all__ = [
     "EntryMode",
+    "EraseMode",
     "FlashSession",
 ]
 
 EntryMode = Literal["auto", "bootloader_only", "hardware_only", "app_only"]
 _VALID_ENTRY_MODES: frozenset[str] = frozenset({"auto", "bootloader_only", "hardware_only", "app_only"})
+_VALID_ERASE_MODES: frozenset[str] = frozenset({"full", "image"})
 _LOGGER = logging.getLogger("flashio.session")
 
 
@@ -107,6 +116,7 @@ class FlashSession:
         entry_mode: EntryMode = "auto",
         probe_names: Sequence[str] | None = None,
         profile: SiliconProfile | str | None = None,
+        erase: EraseMode = "full",
         force: bool = False,
         verify: bool = True,
         reset_after: bool = True,
@@ -115,6 +125,8 @@ class FlashSession:
         """Run entry -> connect -> identify -> validate -> erase -> write -> verify -> reset."""
         if entry_mode not in _VALID_ENTRY_MODES:
             raise ValueError(f"Unsupported entry_mode: {entry_mode!r}")
+        if erase not in _VALID_ERASE_MODES:
+            raise ValueError(f"Unsupported erase mode: {erase!r}")
 
         try:
             driver = self.backends.get(backend)
@@ -161,16 +173,22 @@ class FlashSession:
         _emit(Stage.ENTRY, 1, 1)
 
         _emit(Stage.CONNECT, 0, 1)
+        if isinstance(self.transport, TcpTransport) and not self.transport.is_connected:
+            await self.transport.reconnect()
         try:
             await driver.connect(self.transport)
-        except BootloaderEntryError:
-            if entry_mode != "auto" or probe_result is not None:
-                raise
-            probe_result = await self._enter_via_app_probe(
-                driver_name=driver.name,
-                probe_names=probe_names,
-            )
-            await driver.connect(self.transport)
+        except (BootloaderEntryError, TransportError):
+            if isinstance(self.transport, TcpTransport) and not self.transport.is_connected:
+                await self.transport.reconnect()
+                await driver.connect(self.transport)
+            else:
+                if entry_mode != "auto" or probe_result is not None:
+                    raise
+                probe_result = await self._enter_via_app_probe(
+                    driver_name=driver.name,
+                    probe_names=probe_names,
+                )
+                await driver.connect(self.transport)
         _emit(Stage.CONNECT, 1, 1)
 
         _emit(Stage.IDENTIFY, 0, 1)
@@ -196,7 +214,7 @@ class FlashSession:
         _emit(Stage.VALIDATE, 1, 1)
 
         _emit(Stage.ERASE, 0, 1)
-        await driver.erase(self.transport, target, image)
+        await driver.erase(self.transport, target, image, mode=erase)
         _emit(Stage.ERASE, 1, 1)
 
         def _write_progress(current: int, total: int) -> None:

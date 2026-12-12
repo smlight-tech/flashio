@@ -36,7 +36,7 @@ from wirespec.xmodem import (
 )
 
 from flashio._validation import require_positive_float, require_positive_int
-from flashio.backends.base import WriteProgressCallback
+from flashio.backends.base import EraseMode, WriteProgressCallback
 from flashio.errors import BootloaderEntryError, FlashWriteError, ImageError, ImageValidationError, TransportError
 from flashio.events import TargetInfo
 from flashio.firmware import FirmwareImage
@@ -234,8 +234,17 @@ class GeckoBackend:
                     f"GBL image contains forbidden tag 0x{int(tag.tag_id):08X}, rejected for app updates"
                 )
 
-    async def erase(self, transport: ByteTransport, target: TargetInfo, image: FirmwareImage) -> None:
+    async def erase(
+        self,
+        transport: ByteTransport,
+        target: TargetInfo,
+        image: FirmwareImage,
+        *,
+        mode: EraseMode = "full",
+    ) -> None:
         """No-op: Gecko Bootloader erases flash pages on-the-fly during XMODEM upload."""
+        if mode not in ("full", "image"):
+            raise ValueError(f"Unsupported erase mode: {mode!r}")
         del transport, target, image
         _LOGGER.debug("Gecko Bootloader erases pages on-the-fly during XMODEM upload; skipping explicit erase")
 

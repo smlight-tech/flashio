@@ -63,6 +63,11 @@ class RxBuffer:
         self._eof = True
         self._event.set()
 
+    @property
+    def is_eof(self) -> bool:
+        """Return ``True`` once EOF has been signalled on this buffer."""
+        return self._eof
+
     def clear(self) -> int:
         dropped = len(self._buf) - self._pos
         self._buf.clear()

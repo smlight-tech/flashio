@@ -9,6 +9,7 @@ from .base import (
     BACKEND_ENTRY_POINT_GROUP,
     BackendRegistry,
     BootloaderBackend,
+    EraseMode,
     WriteProgressCallback,
 )
 from .esp import EspBackend, StubImage, default_esp_stub
@@ -20,6 +21,7 @@ __all__ = [
     "DEFAULT_COALESCE_GAP",
     "BackendRegistry",
     "BootloaderBackend",
+    "EraseMode",
     "EspBackend",
     "GeckoBackend",
     "SblBackend",

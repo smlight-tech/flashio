@@ -67,7 +67,7 @@ from wirespec.sbl_f2 import (
 )
 
 from flashio._validation import require_non_negative_int, require_positive_float
-from flashio.backends.base import WriteProgressCallback
+from flashio.backends.base import EraseMode, WriteProgressCallback
 from flashio.errors import (
     BootloaderEntryError,
     FlasherError,
@@ -626,14 +626,50 @@ class SblBackend:
         except CcfgValidationError as err:
             raise ImageValidationError(str(err)) from err
 
-    async def erase(self, transport: ByteTransport, target: TargetInfo, image: FirmwareImage) -> None:
-        """Erase main flash bank (and separate CCFG sector on Cortex-M33 devices)."""
-        del image
-        _LOGGER.debug("Erasing main flash bank on %s", target.chip_name)
-        await self.bank_erase(transport)
-        if isinstance(target.profile, TiChipSpec) and target.profile.m33:
-            _LOGGER.debug("Erasing separate CCFG sector at 0x%08X", target.profile.ccfg_base)
-            await self.sector_erase(transport, target.profile.ccfg_base)
+    async def erase(
+        self,
+        transport: ByteTransport,
+        target: TargetInfo,
+        image: FirmwareImage,
+        *,
+        mode: EraseMode = "full",
+    ) -> None:
+        """Erase target flash according to ``mode`` (``full`` or ``image``).
+
+        - ``"full"``: erases the main flash bank (plus the separate CCFG sector on Cortex-M33).
+        - ``"image"``: erases only the flash sectors touched by ``image`` segments (preserving NVM/NVS).
+        """
+        if mode not in ("full", "image"):
+            raise ValueError(f"Unsupported erase mode: {mode!r}")
+        if mode == "full":
+            _LOGGER.debug("Erasing main flash bank on %s", target.chip_name)
+            await self.bank_erase(transport)
+            if isinstance(target.profile, TiChipSpec) and target.profile.m33:
+                _LOGGER.debug("Erasing separate CCFG sector at 0x%08X", target.profile.ccfg_base)
+                await self.sector_erase(transport, target.profile.ccfg_base)
+            return
+
+        segments = image.segments(max_gap=self._coalesce_gap, fill=0xFF)
+        if not segments:
+            raise ImageValidationError("Firmware image is empty")
+        page_size = target.profile.page_size if isinstance(target.profile, TiChipSpec) else LEGACY_PAGE_SIZE
+        sectors: set[int] = set()
+        for seg in segments:
+            first_sector = (seg.address // page_size) * page_size
+            last_sector = ((seg.end - 1) // page_size) * page_size
+            addr = first_sector
+            while addr <= last_sector:
+                sectors.add(addr)
+                addr += page_size
+        sorted_sectors = sorted(sectors)
+        _LOGGER.debug(
+            "Erasing %d image sector(s) on %s (page_size=%d)",
+            len(sorted_sectors),
+            target.chip_name,
+            page_size,
+        )
+        for sector_addr in sorted_sectors:
+            await self.sector_erase(transport, sector_addr)
 
     async def write(
         self,

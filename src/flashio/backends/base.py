@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 from flashio._registry import _Registry
 from flashio.events import TargetInfo
@@ -19,11 +19,13 @@ __all__ = [
     "BACKEND_ENTRY_POINT_GROUP",
     "BackendRegistry",
     "BootloaderBackend",
+    "EraseMode",
     "WriteProgressCallback",
 ]
 
 BACKEND_ENTRY_POINT_GROUP = "flashio.backends"
 
+EraseMode = Literal["full", "image"]
 WriteProgressCallback = Callable[[int, int], None]
 
 
@@ -43,7 +45,14 @@ class BootloaderBackend(Protocol):
     def validate(self, target: TargetInfo, image: FirmwareImage, *, force: bool = False) -> None:
         """Pre-flight validate ``image`` against ``target`` before any erase."""
 
-    async def erase(self, transport: ByteTransport, target: TargetInfo, image: FirmwareImage) -> None:
+    async def erase(
+        self,
+        transport: ByteTransport,
+        target: TargetInfo,
+        image: FirmwareImage,
+        *,
+        mode: EraseMode = "full",
+    ) -> None:
         """Erase the flash regions required for ``image``."""
 
     async def write(

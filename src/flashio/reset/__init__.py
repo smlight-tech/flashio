@@ -9,6 +9,7 @@ from .base import CallbackResetStrategy, NoopResetStrategy, ResetStrategy
 from .dtr_rts import Bsl2ResetStrategy, DtrRtsResetStrategy, EspClassicResetStrategy
 from .gpio import (
     SLZB07_GPIO_PATTERN,
+    SLZB07_RESET_PATTERN,
     Cp210xGpioResetStrategy,
     GpiodMultiChipReset,
     GpiodResetStrategy,
@@ -25,6 +26,7 @@ from .slzb_os import SlzbOsResetStrategy
 
 __all__ = [
     "SLZB07_GPIO_PATTERN",
+    "SLZB07_RESET_PATTERN",
     "Bsl2ResetStrategy",
     "CallbackResetStrategy",
     "Cp210xGpioResetStrategy",

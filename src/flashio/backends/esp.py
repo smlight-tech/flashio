@@ -58,7 +58,7 @@ from wirespec.esp import (
 )
 
 from flashio._validation import require_non_negative_int, require_positive_float, require_positive_int
-from flashio.backends.base import WriteProgressCallback
+from flashio.backends.base import EraseMode, WriteProgressCallback
 from flashio.errors import (
     BootloaderEntryError,
     FlasherError,
@@ -624,8 +624,17 @@ class EspBackend:
             except EspSpecError as err:
                 raise ImageValidationError(f"Invalid ESP full-flash image: {err}") from err
 
-    async def erase(self, transport: ByteTransport, target: TargetInfo, image: FirmwareImage) -> None:
+    async def erase(
+        self,
+        transport: ByteTransport,
+        target: TargetInfo,
+        image: FirmwareImage,
+        *,
+        mode: EraseMode = "full",
+    ) -> None:
         """No-op: ESP ROM/stub ``FLASH_BEGIN`` / ``FLASH_DEFL_BEGIN`` erases target sectors on write."""
+        if mode not in ("full", "image"):
+            raise ValueError(f"Unsupported erase mode: {mode!r}")
         del transport, image
         _LOGGER.debug("ESP erase deferred to FLASH_BEGIN / FLASH_DEFL_BEGIN on %s", target.chip_name)
 

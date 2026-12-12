@@ -72,7 +72,15 @@ class _DummyBackend:
         if self._fail_validate and not force:
             raise ImageValidationError("CCFG validation failed")
 
-    async def erase(self, transport: ByteTransport, target: TargetInfo, image: FirmwareImage) -> None:
+    async def erase(
+        self,
+        transport: ByteTransport,
+        target: TargetInfo,
+        image: FirmwareImage,
+        *,
+        mode: str = "full",
+    ) -> None:
+        del target, image, mode
         self.events.append("erase")
         await transport.write(b"ERASE")
 

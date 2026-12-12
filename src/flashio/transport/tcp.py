@@ -158,6 +158,22 @@ class TcpTransport:
         self._transport = transport
         self._protocol = protocol
 
+    @property
+    def is_connected(self) -> bool:
+        """Return ``True`` while the underlying TCP socket is open and has not hit EOF."""
+        return (
+            self._transport is not None
+            and not self._transport.is_closing()
+            and self._protocol is not None
+            and not self._protocol.closed.is_set()
+            and not self._rx.is_eof
+        )
+
+    async def reconnect(self) -> None:
+        """Close any existing TCP socket and establish a fresh connection to ``host:port``."""
+        await self.close()
+        await self.open()
+
     async def close(self, *, clear_lines: bool = True) -> None:
         del clear_lines
         transport = self._transport
