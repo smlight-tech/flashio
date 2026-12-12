@@ -900,3 +900,52 @@ async def test_ezsp_write_eui64_independent_golden_wire_payloads() -> None:
     async with MemoryTransport(on_write=ncp_mfg.feed) as transport:
         assert await write_eui64(transport, target_eui, timeout=0.5) == "mfg"
     assert ncp_mfg.raw_ezsp_commands[-1] == expected_set_mfg_token_ezsp
+
+
+async def test_ezsp_independent_golden_ash_tx_rx_vectors() -> None:
+    """Independent hard-coded UG101 ASHv2 TX/RX wire vectors (no ASH/EZSP encoder helpers)."""
+    # Hard-coded NCP RX frames:
+    # 1. RSTACK(v2, SOFTWARE=0x0B): CAN(1A) C1 02 0B CRC(0A 52) FLAG(7E)
+    rstack_rx = bytes.fromhex("1ac1020b0a527e")
+    # 2. DATA(frm=0, ack=1) carrying LFSR-randomized EZSP v4 version rsp
+    #    (seq=0, fc=0x80, id=0x00, proto=4, stack_type=0x02, stack_ver=0x5810)
+    version_rsp_rx = bytes.fromhex("0142a1a8502805eabeee7e")
+    # 3. DATA(frm=1, ack=2) carrying LFSR-randomized EZSP v4 getEui64 rsp
+    #    (seq=1, fc=0x80, id=0x26, eui64=0102030405060708)
+    eui64_rsp_rx = bytes.fromhex("1243a18e552816b65c924d2d5f857e")
+
+    expected_tx_rst = bytes.fromhex("1ac038bc7e")
+    expected_tx_ver = bytes.fromhex("004221a850ed2c7e")
+    expected_tx_ack1 = bytes.fromhex("8160597e")
+    # ctrl=0x11 (frm=1, ack=1) is XON so byte-stuffed as 7D 31
+    expected_tx_eui = bytes.fromhex("7d3143218ee8bf7e")
+    expected_tx_ack2 = bytes.fromhex("82503a7e")
+
+    def _golden_ncp(tx: bytes) -> bytes | None:
+        if tx == expected_tx_rst:
+            return rstack_rx
+        if tx == expected_tx_ver:
+            return version_rsp_rx
+        if tx == expected_tx_eui:
+            return eui64_rsp_rx
+        return None
+
+    probe = EzspProbe(timeout=0.5)
+    async with MemoryTransport(on_write=_golden_ncp) as transport:
+        result = await probe.query(transport)
+        assert transport.tx_history == [
+            expected_tx_rst,
+            expected_tx_ver,
+            expected_tx_ack1,
+            expected_tx_eui,
+            expected_tx_ack2,
+        ]
+
+    assert result == EzspProbeResult(
+        protocol_version=4,
+        stack_type=0x02,
+        stack_version=0x5810,
+        eui64=bytes.fromhex("0102030405060708"),
+        ash_version=2,
+        reset_code=0x0B,
+    )

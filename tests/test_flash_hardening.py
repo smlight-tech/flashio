@@ -13,9 +13,11 @@ from pathlib import Path
 import pytest
 from sparsehex import SparseHex
 from wirespec import FirmwareFormat
+from wirespec.esp import CHIP_DETECT_MAGIC_REG_ADDR, EspCommand, SlipDeframer, slip_encode
 from wirespec.sbl import SBL_ACK, decode_packet, encode_packet
 from wirespec.sbl_f2 import CC2652P7, CC2674P10, SblCommand, SblStatus
 from wirespec.slzb import SlzbHttpRequest, SlzbOsApiVersion
+from wirespec.xmodem import GECKO_MENU_UPLOAD_GBL, XMODEM_ACK, XMODEM_EOT, XMODEM_PACKET_SIZE, decode_xmodem_packet
 
 from flashio import (
     SLZB07_RESET_PATTERN,
@@ -24,8 +26,10 @@ from flashio import (
     BootloaderEntryError,
     Cp210xReset,
     EraseMode,
+    EspBackend,
     FirmwareImage,
     FlashSession,
+    GeckoBackend,
     ImageError,
     MemoryTransport,
     ProbeRegistry,
@@ -35,6 +39,7 @@ from flashio import (
     Stage,
     TargetInfo,
     TcpTransport,
+    TransportError,
     WireTapTransport,
     flash_sync,
     transport_from_url,
@@ -519,3 +524,155 @@ async def test_flash_session_auto_fallback_after_tcp_reconnect() -> None:
     # 1: initial connect (dropped), 2: post-reconnect connect (app mode -> BootloaderEntryError),
     # 3: post-app-probe connect (bootloader mode -> OK).
     assert backend.connect_calls == 3
+
+
+class ChunkedMemoryTransport(MemoryTransport):
+    """MemoryTransport whose read() yields at most *chunk* bytes per event-loop turn."""
+
+    def __init__(
+        self,
+        *,
+        chunk: int = 1,
+        baudrate: int = 115200,
+        dtr: bool = False,
+        rts: bool = False,
+        on_write: Callable[[bytes], bytes | None] | None = None,
+    ) -> None:
+        super().__init__(baudrate=baudrate, dtr=dtr, rts=rts, on_write=on_write)
+        if chunk <= 0:
+            raise ValueError(f"chunk must be positive, got {chunk!r}")
+        self._chunk = chunk
+        self.read_calls = 0
+
+    async def read(self, n: int = -1, *, timeout: float | None = None) -> bytes:
+        self._require_open()
+        await asyncio.sleep(0)
+        self.read_calls += 1
+        limit = self._chunk if n < 0 else min(n, self._chunk)
+        return await self._rx.read(limit, timeout=timeout)
+
+    async def read_exact(self, n: int, *, timeout: float | None = None) -> bytes:
+        self._require_open()
+        buf = bytearray()
+        async with asyncio.timeout(timeout):
+            while len(buf) < n:
+                part = await self.read(n - len(buf))
+                if not part:
+                    raise TransportError(f"Unexpected EOF: expected {n} bytes, got {len(buf)}")
+                buf.extend(part)
+        return bytes(buf)
+
+
+async def test_chunked_1byte_reads_smoke_sbl_gecko_esp() -> None:
+    """SBL, Gecko, and ESP backends all handle 1-byte fragmented reads cleanly."""
+    # 1. SBL: connect + get_chip_id
+    sbl_buf = bytearray()
+
+    def _sbl_responder(tx: bytes) -> bytes | None:
+        sbl_buf.extend(tx)
+        out = bytearray()
+        while sbl_buf:
+            if sbl_buf[:2] == b"\x55\x55":
+                del sbl_buf[:2]
+                out.extend(SBL_ACK)
+            elif sbl_buf[:2] == SBL_ACK:
+                del sbl_buf[:2]
+            else:
+                size = sbl_buf[0]
+                if len(sbl_buf) < size:
+                    break
+                payload, consumed = decode_packet(bytes(sbl_buf[:size]))
+                del sbl_buf[:consumed]
+                if payload[0] == int(SblCommand.GET_CHIP_ID):
+                    chip_id_raw = struct.pack(">I", 0x3202F000)
+                    out.extend(SBL_ACK + encode_packet(chip_id_raw[0], chip_id_raw[1:]))
+                elif payload[0] == int(SblCommand.GET_STATUS):
+                    out.extend(_sbl_ack_and_status(SblStatus.SUCCESS))
+        return bytes(out) if out else None
+
+    async with ChunkedMemoryTransport(chunk=1, on_write=_sbl_responder) as sbl_tx:
+        sbl = SblBackend(sync_timeout=1.0, ack_timeout=1.0, response_timeout=1.0)
+        await sbl.connect(sbl_tx)
+        chip_id = await sbl.get_chip_id(sbl_tx)
+        assert chip_id == 0x3202F000
+        assert sbl_tx.read_calls >= 10
+
+    # 2. Gecko: connect + write (2 XMODEM blocks)
+    gecko_state = "menu"
+    gecko_pkt_buf = bytearray()
+    gecko_received = bytearray()
+
+    def _gecko_responder(tx: bytes) -> bytes | None:
+        nonlocal gecko_state
+        if gecko_state == "menu":
+            if tx == b"\n":
+                return b"\r\nGecko Bootloader v2.0.0\r\n1. upload gbl\r\n2. run\r\nBL > "
+            if tx == GECKO_MENU_UPLOAD_GBL:
+                gecko_state = "xmodem"
+                gecko_pkt_buf.clear()
+                return b"\r\nbegin upload\r\nC"
+            return None
+        if tx == bytes([XMODEM_EOT]) and not gecko_pkt_buf:
+            gecko_state = "menu"
+            return bytes([XMODEM_ACK]) + b"\r\nSerial upload complete\r\nBL > "
+        gecko_pkt_buf.extend(tx)
+        if len(gecko_pkt_buf) < XMODEM_PACKET_SIZE:
+            return None
+        raw_pkt = bytes(gecko_pkt_buf[:XMODEM_PACKET_SIZE])
+        del gecko_pkt_buf[:XMODEM_PACKET_SIZE]
+        pkt = decode_xmodem_packet(raw_pkt)
+        gecko_received.extend(pkt.data)
+        return bytes([XMODEM_ACK])
+
+    gbl_payload = bytes((i * 19 + 7) & 0xFF for i in range(160))
+    gecko_image = FirmwareImage.from_bytes(gbl_payload, format=FirmwareFormat.RAW_BIN)
+    gecko_target = TargetInfo(backend="gecko", chip_name="EFR32MG24", flash_size=0x180000)
+    async with ChunkedMemoryTransport(chunk=1, on_write=_gecko_responder) as gecko_tx:
+        gecko = GeckoBackend()
+        await gecko.connect(gecko_tx)
+        await gecko.write(gecko_tx, gecko_target, gecko_image)
+        assert gecko_received[: len(gbl_payload)] == gbl_payload
+        assert gecko_tx.read_calls >= 50
+
+    # 3. ESP: connect + identify (ESP32-S3 + 4 MiB SPI flash)
+    esp_deframer = SlipDeframer()
+    esp_regs: dict[int, int] = {}
+
+    def _esp_reply(cmd: int, *, value: int = 0, status: int = 0, error: int = 0) -> bytes:
+        body = bytes((status, error, 0, 0))
+        return slip_encode(struct.pack("<BBHI", 0x01, cmd, len(body), value) + body)
+
+    def _esp_responder(tx: bytes) -> bytes | None:
+        out = bytearray()
+        for frame in esp_deframer.feed(tx):
+            if len(frame) < 8:
+                continue
+            _direction, cmd, size, _csum = struct.unpack_from("<BBHI", frame, 0)
+            payload = frame[8 : 8 + size]
+            if cmd == int(EspCommand.SYNC):
+                out.extend(_esp_reply(cmd))
+            elif cmd == int(EspCommand.READ_REG):
+                (addr,) = struct.unpack("<I", payload)
+                val = 0x00000009 if addr == CHIP_DETECT_MAGIC_REG_ADDR else esp_regs.get(addr, 0)
+                out.extend(_esp_reply(cmd, value=val))
+            elif cmd == int(EspCommand.GET_SECURITY_INFO):
+                out.extend(_esp_reply(cmd, status=1, error=0x05))
+            elif cmd == int(EspCommand.WRITE_REG):
+                addr, value, _mask, _delay = struct.unpack("<IIII", payload)
+                esp_regs[addr] = value
+                if addr == 0x60002000 and (value & (1 << 18)):
+                    if (esp_regs.get(0x60002020, 0) & 0xFF) == 0x9F:
+                        esp_regs[0x60002058] = 0x1640EF
+                    esp_regs[addr] = 0
+                out.extend(_esp_reply(cmd))
+            elif cmd in (int(EspCommand.SPI_ATTACH), int(EspCommand.SPI_SET_PARAMS)):
+                out.extend(_esp_reply(cmd))
+        return bytes(out) if out else None
+
+    async with ChunkedMemoryTransport(chunk=1, on_write=_esp_responder) as esp_tx:
+        esp = EspBackend(sync_timeout=1.0, command_timeout=1.0, allow_default_stub=False)
+        await esp.connect(esp_tx)
+        target = await esp.identify(esp_tx)
+        assert target.chip_name == "ESP32-S3"
+        assert target.flash_size == 4 * 1024 * 1024
+        assert esp_tx.read_calls >= 50

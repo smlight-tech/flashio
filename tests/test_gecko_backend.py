@@ -611,3 +611,173 @@ async def test_gecko_bootloader_probe_maps_oserror_to_transport_error() -> None:
     async with _FailingReadTransport() as tx_read_err:
         with pytest.raises(TransportError, match="reading Gecko Bootloader prompt"):
             await probe.probe(tx_read_err)
+
+
+async def test_gecko_xmodem_timeout_retransmit_noise_before_ack_and_exact_padding() -> None:
+    # 300-byte GBL3 (40 B container overhead + 260 B app payload) -> 3 XMODEM blocks (384 B)
+    # with exactly 84 trailing 0x1A padding bytes.
+    gbl_300 = _build_valid_gbl3(payload_size=260)
+    assert len(gbl_300) == 300
+    image = FirmwareImage.from_bytes(gbl_300)
+    target = TargetInfo(backend="gecko", chip_name="EFR32", flash_size=0)
+
+    # 1. Block-reply timeout -> retransmit: drop ACK for block 1 once, then ACK.
+    dropped_block1_once = False
+    sim_timeout = _FakeGeckoBootloader(cold_banner=True)
+
+    def _drop_first_block_ack(tx: bytes) -> bytes | None:
+        nonlocal dropped_block1_once
+        reply = sim_timeout.handle_tx(tx)
+        if not dropped_block1_once and len(sim_timeout.received_blocks) == 1 and reply == bytes([XMODEM_ACK]):
+            dropped_block1_once = True
+            # Roll back simulator state so the retransmitted block 1 is accepted cleanly.
+            sim_timeout.received_blocks.pop()
+            del sim_timeout.received_data[-128:]
+            sim_timeout._expected_block = 1
+            return None
+        return reply
+
+    backend = GeckoBackend(prompt_timeout=0.5, xmodem_timeout=0.05, upload_timeout=0.5, max_retries=3)
+    async with MemoryTransport(on_write=_drop_first_block_ack) as transport:
+        await backend.write(transport, target, image)
+        pkt1 = next(tx for tx in transport.tx_history if len(tx) == 133)
+        assert transport.tx_history.count(pkt1) == 2
+
+    # Assert exact 0x1A padding on the 300-byte GBL -> 384 bytes total (do NOT slice padding off).
+    assert len(sim_timeout.received_data) == 384
+    assert bytes(sim_timeout.received_data[:300]) == gbl_300
+    assert bytes(sim_timeout.received_data[300:384]) == b"\x1a" * 84
+
+    # 2. Noise bytes before ACK: responder replies 43 43 06 (C C ACK) for each block -> succeeds.
+    sim_noise = _FakeGeckoBootloader(cold_banner=True)
+
+    def _noise_before_ack(tx: bytes) -> bytes | None:
+        reply = sim_noise.handle_tx(tx)
+        if reply == bytes([XMODEM_ACK]):
+            return bytes.fromhex("434306")
+        return reply
+
+    async with MemoryTransport(on_write=_noise_before_ack) as transport:
+        await backend.write(transport, target, image)
+
+    assert len(sim_noise.received_data) == 384
+    assert bytes(sim_noise.received_data[:300]) == gbl_300
+    assert bytes(sim_noise.received_data[300:384]) == b"\x1a" * 84
+
+
+async def test_gecko_xmodem_can_before_c_can_at_eot_and_timeout_at_eot() -> None:
+    image = FirmwareImage.from_bytes(_build_valid_gbl3(payload_size=128))
+    target = TargetInfo(backend="gecko", chip_name="EFR32", flash_size=0)
+    backend = GeckoBackend(prompt_timeout=0.2, xmodem_timeout=0.03, upload_timeout=0.2, max_retries=2)
+
+    # 1. CAN (0x18) before 'C' -> FlashWriteError matching "before start".
+    def _can_before_c(tx: bytes) -> bytes | None:
+        if tx == GECKO_MENU_UPLOAD_GBL:
+            return b"\r\nbegin upload\r\n\x18"
+        return None
+
+    async with MemoryTransport(on_write=_can_before_c) as transport:
+        with pytest.raises(FlashWriteError, match="before start"):
+            await backend.write(transport, target, image)
+
+    # 2. CAN (0x18) at EOT -> FlashWriteError matching r"at EOT \(CAN\)".
+    sim_can_eot = _FakeGeckoBootloader(cold_banner=True)
+
+    def _can_at_eot(tx: bytes) -> bytes | None:
+        if tx == bytes([XMODEM_EOT]):
+            return bytes([XMODEM_CAN])
+        return sim_can_eot.handle_tx(tx)
+
+    async with MemoryTransport(on_write=_can_at_eot) as transport:
+        with pytest.raises(FlashWriteError, match=r"at EOT \(CAN\)"):
+            await backend.write(transport, target, image)
+
+    # 3. Timeout at EOT -> FlashWriteError and best-effort CAN CAN.
+    sim_timeout_eot = _FakeGeckoBootloader(cold_banner=True)
+
+    def _silent_at_eot(tx: bytes) -> bytes | None:
+        if tx == bytes([XMODEM_EOT]):
+            return None
+        return sim_timeout_eot.handle_tx(tx)
+
+    async with MemoryTransport(on_write=_silent_at_eot) as transport:
+        with pytest.raises(FlashWriteError, match="did not ACK XMODEM EOT"):
+            await backend.write(transport, target, image)
+
+    assert sim_timeout_eot.can_received is True
+
+
+async def test_gecko_xmodem_independent_crc16_golden_wire_vector() -> None:
+    def _crc16_xmodem(data: bytes) -> int:
+        crc = 0x0000
+        for byte in data:
+            crc ^= byte << 8
+            for _ in range(8):
+                crc = (((crc << 1) ^ 0x1021) if (crc & 0x8000) else (crc << 1)) & 0xFFFF
+        return crc
+
+    # Standard CRC-16/XMODEM check value for "123456789".
+    assert _crc16_xmodem(b"123456789") == 0x31C3
+
+    payload = b"123456789"
+    padded = payload + b"\x1a" * (128 - len(payload))
+    assert _crc16_xmodem(padded) == 0xE447
+
+    expected_block1 = bytes.fromhex("0101FE313233343536373839" + ("1A" * 119) + "E447")
+    assert len(expected_block1) == 133
+
+    def _raw_xmodem_responder(tx: bytes) -> bytes | None:
+        if tx == b"1":
+            return b"\r\nbegin upload\r\nC"
+        if tx == bytes([0x04]):
+            return b"\x06\r\nSerial upload complete\r\nBL > "
+        if len(tx) == 133:
+            return b"\x06"
+        return None
+
+    image = FirmwareImage.from_bytes(payload)
+    target = TargetInfo(backend="gecko", chip_name="EFR32", flash_size=0)
+    backend = GeckoBackend(prompt_timeout=0.5, xmodem_timeout=0.5, upload_timeout=0.5)
+
+    async with MemoryTransport(on_write=_raw_xmodem_responder) as transport:
+        await backend.write(transport, target, image)
+        assert transport.tx_history[0] == b"1"
+        assert transport.tx_history[1] == expected_block1
+        assert transport.tx_history[2] == bytes([0x04])
+
+
+async def test_gecko_write_cancellation_mid_transfer_closes_transport() -> None:
+    # 552-byte GBL3 -> 5 XMODEM blocks; responder goes silent on block 3.
+    image = FirmwareImage.from_bytes(_build_valid_gbl3(payload_size=512))
+    target = TargetInfo(backend="gecko", chip_name="EFR32", flash_size=0)
+    backend = GeckoBackend(prompt_timeout=0.5, xmodem_timeout=5.0, upload_timeout=5.0)
+
+    sim = _FakeGeckoBootloader(cold_banner=True)
+    block3_sent = asyncio.Event()
+    blocks_seen = 0
+
+    def _silent_on_block3(tx: bytes) -> bytes | None:
+        nonlocal blocks_seen
+        if len(tx) == XMODEM_PACKET_SIZE:
+            blocks_seen += 1
+            if blocks_seen == 3:
+                block3_sent.set()
+                return None
+        return sim.handle_tx(tx)
+
+    transport = MemoryTransport(on_write=_silent_on_block3)
+
+    async def _run_write() -> None:
+        async with transport:
+            await backend.write(transport, target, image)
+
+    task = asyncio.create_task(_run_write())
+    await asyncio.wait_for(block3_sent.wait(), timeout=1.0)
+    await asyncio.sleep(0)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert blocks_seen == 3
+    assert transport.closed is True

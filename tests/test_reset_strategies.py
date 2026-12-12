@@ -356,6 +356,8 @@ def _make_fake_gpiod_with_chips(
     chip_labels: Mapping[str, str],
     *,
     fail_label_paths: set[str] | None = None,
+    fail_set_values_on_call: int | None = None,
+    fail_set_values_exc: Exception | None = None,
 ) -> types.ModuleType:
     line_ns = types.SimpleNamespace(
         Direction=types.SimpleNamespace(OUTPUT="OUTPUT", INPUT="INPUT"),
@@ -385,6 +387,9 @@ def _make_fake_gpiod_with_chips(
             return types.SimpleNamespace(label=chip_labels[self._path])
 
     class _Request:
+        def __init__(self) -> None:
+            self._set_calls = 0
+
         def __enter__(self) -> _Request:
             return self
 
@@ -392,6 +397,9 @@ def _make_fake_gpiod_with_chips(
             recorded["closed"] = True
 
         def set_values(self, values: Mapping[int, str]) -> None:
+            self._set_calls += 1
+            if fail_set_values_on_call is not None and self._set_calls == fail_set_values_on_call:
+                raise (fail_set_values_exc if fail_set_values_exc is not None else OSError(errno.EIO, "i/o error"))
             recorded.setdefault("updates", []).append(dict(values))
 
         def reconfigure_lines(self, config: Mapping[int, _LineSettings]) -> None:
@@ -1286,3 +1294,50 @@ async def test_esp_usb_jtag_reset_to_app_errno_scoping(monkeypatch: pytest.Monke
             await strategy.reset_to_app(tx_init)
     finally:
         await tx_init.close(clear_lines=False)
+
+
+async def test_gpiod_release_to_input_on_error_and_cancellation(monkeypatch: pytest.MonkeyPatch) -> None:
+    fast_pattern = tuple(GpioPattern(pins=step.pins, delay_s=0.0) for step in SLZB07_GPIO_PATTERN)
+
+    # (a) set_values raises OSError(EIO) on 2nd call -> BootloaderEntryError, lines reconfigured to INPUT & closed.
+    err_recorded: dict[str, Any] = {}
+    monkeypatch.setitem(
+        sys.modules,
+        "gpiod",
+        _make_fake_gpiod_with_chips(
+            err_recorded,
+            {"/dev/gpiochip4": "cp210x"},
+            fail_set_values_on_call=2,
+            fail_set_values_exc=OSError(errno.EIO, "i/o error"),
+        ),
+    )
+    strategy = Cp210xReset(chip="/dev/gpiochip4", steps=fast_pattern, settle_delay_s=0.0)
+    async with MemoryTransport() as tx:
+        with pytest.raises(BootloaderEntryError, match="i/o error"):
+            await strategy.invoke(tx)
+    assert err_recorded["reconfigured"] == {4: "INPUT", 5: "INPUT"}
+    assert err_recorded["closed"] is True
+
+    # (b) CancelledError during a step delay -> CancelledError, lines reconfigured to INPUT & closed.
+    cancel_recorded: dict[str, Any] = {}
+    monkeypatch.setitem(
+        sys.modules,
+        "gpiod",
+        _make_fake_gpiod_with_chips(cancel_recorded, {"/dev/gpiochip4": "cp210x"}),
+    )
+    slow_steps = (
+        GpioPattern(pins={4: True, 5: True}, delay_s=0.0),
+        GpioPattern(pins={4: False, 5: False}, delay_s=10.0),
+        GpioPattern(pins={4: True, 5: False}, delay_s=0.0),
+    )
+    cancel_strategy = Cp210xReset(chip="/dev/gpiochip4", steps=slow_steps, settle_delay_s=0.0)
+    async with MemoryTransport() as tx:
+        task = asyncio.create_task(cancel_strategy.invoke(tx))
+        async with asyncio.timeout(1.0):
+            while "updates" not in cancel_recorded:
+                await asyncio.sleep(0.005)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert cancel_recorded["reconfigured"] == {4: "INPUT", 5: "INPUT"}
+    assert cancel_recorded["closed"] is True

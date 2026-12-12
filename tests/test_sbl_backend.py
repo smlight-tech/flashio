@@ -619,3 +619,146 @@ async def test_sbl_multi_chunk_send_data_cc26_disambiguation_progress_dedup_and_
             await backend.crc32(tx, 0x0000, 16)
         with pytest.raises(TransportError, match="NACKed RESET"):
             await backend.reset(tx, info)
+
+
+async def test_sbl_noisy_sync_and_one_byte_dripped_response() -> None:
+    backend = SblBackend(sync_timeout=0.5, ack_timeout=0.5, response_timeout=0.5)
+
+    # 1. Noisy sync: responder replies FF 00 00 CC to 55 55 -> connect() succeeds.
+    def _noisy_sync_responder(tx: bytes) -> bytes | None:
+        if tx == bytes.fromhex("5555"):
+            return bytes.fromhex("FF0000CC")
+        return None
+
+    async with MemoryTransport(on_write=_noisy_sync_responder) as transport:
+        await backend.connect(transport)
+        assert transport.tx_history == [bytes.fromhex("5555")]
+
+    # 2. 1-byte dripped response: feed 00 CC 06 33 31 02 00 00 and status 00 CC 03 40 40
+    #    1 byte per `await asyncio.sleep(0)` tick -> get_chip_id() returns 0x31020000.
+    async with MemoryTransport() as transport:
+
+        async def _drip_responder() -> None:
+            cmd = await transport.read_tx(timeout=1.0)
+            assert cmd == bytes.fromhex("032828")
+            for byte in bytes.fromhex("00CC063331020000"):
+                await asyncio.sleep(0)
+                transport.feed_rx(bytes([byte]))
+
+            host_ack = await transport.read_tx(timeout=1.0)
+            assert host_ack == bytes.fromhex("00CC")
+            status_cmd = await transport.read_tx(timeout=1.0)
+            assert status_cmd == bytes.fromhex("032323")
+            for byte in bytes.fromhex("00CC034040"):
+                await asyncio.sleep(0)
+                transport.feed_rx(bytes([byte]))
+
+            final_ack = await transport.read_tx(timeout=1.0)
+            assert final_ack == bytes.fromhex("00CC")
+
+        feeder = asyncio.create_task(_drip_responder())
+        chip_id = await backend.get_chip_id(transport)
+        await feeder
+
+    assert chip_id == 0x31020000
+
+
+async def test_sbl_malformed_packets_get_status_nack_and_second_send_data_nack() -> None:
+    backend = SblBackend(sync_timeout=0.5, ack_timeout=0.5, response_timeout=0.5, erase_timeout=0.5)
+
+    # 1. 2-byte GET_STATUS payload error: reply 00 CC 04 41 40 01 to GET_STATUS -> FlashWriteError.
+    def _two_byte_status_responder(tx: bytes) -> bytes | None:
+        if tx in (bytes.fromhex("00CC"), bytes.fromhex("0033")):
+            return None
+        if tx == bytes.fromhex("032323"):
+            return bytes.fromhex("00CC04414001")
+        return bytes.fromhex("00CC")
+
+    async with MemoryTransport(on_write=_two_byte_status_responder) as transport:
+        with pytest.raises(FlashWriteError, match="payload length: 2"):
+            await backend.bank_erase(transport)
+
+    # 2. size=2 packet error: reply 00 CC 02 00 after GET_CHIP_ID -> BootloaderEntryError.
+    def _size_two_responder(tx: bytes) -> bytes | None:
+        if tx == bytes.fromhex("032828"):
+            return bytes.fromhex("00CC0200")
+        return None
+
+    async with MemoryTransport(on_write=_size_two_responder) as transport:
+        with pytest.raises(BootloaderEntryError, match="packet size: 2"):
+            await backend.get_chip_id(transport)
+
+    # 3. NACK (00 33) on GET_STATUS -> FlashWriteError matching NACKed COMMAND_GET_STATUS.
+    def _nack_get_status_responder(tx: bytes) -> bytes | None:
+        if tx == bytes.fromhex("032323"):
+            return bytes.fromhex("0033")
+        return bytes.fromhex("00CC")
+
+    async with MemoryTransport(on_write=_nack_get_status_responder) as transport:
+        with pytest.raises(FlashWriteError, match="NACKed COMMAND_GET_STATUS"):
+            await backend.bank_erase(transport)
+
+    # 4. NACK (00 33) on second SEND_DATA -> FlashWriteError matching NACKed SEND_DATA
+    #    and no further SEND_DATA reaches the wire.
+    send_data_count = 0
+
+    def _nack_second_send_data(tx: bytes) -> bytes | None:
+        nonlocal send_data_count
+        if tx in (bytes.fromhex("00CC"), bytes.fromhex("0033")):
+            return None
+        if tx == bytes.fromhex("032323"):
+            return bytes.fromhex("00CC034040")
+        if len(tx) >= 3 and tx[2] == int(SblCommand.SEND_DATA):
+            send_data_count += 1
+            if send_data_count == 2:
+                return bytes.fromhex("0033")
+        return bytes.fromhex("00CC")
+
+    payload_3_chunks = bytes((i * 5 + 1) & 0xFF for i in range(252 * 3))
+    async with MemoryTransport(on_write=_nack_second_send_data) as transport:
+        with pytest.raises(FlashWriteError, match="NACKed SEND_DATA"):
+            await backend.write_memory(transport, 0x0000, payload_3_chunks)
+
+    assert send_data_count == 2
+
+
+async def test_sbl_independent_golden_wire_vectors() -> None:
+    backend = SblBackend(sync_timeout=0.5, ack_timeout=0.5, response_timeout=0.5)
+
+    # 1. download(0, 252) sends exact hard-coded wire frame (additive sum 0x1D, not XOR 0xDD).
+    def _download_responder(tx: bytes) -> bytes | None:
+        if tx == bytes.fromhex("00CC"):
+            return None
+        if tx == bytes.fromhex("032323"):
+            return bytes.fromhex("00CC034040")
+        return bytes.fromhex("00CC")
+
+    async with MemoryTransport(on_write=_download_responder) as transport:
+        await backend.download(transport, 0, 252)
+        assert transport.tx_history[0] == bytes.fromhex("0B1D2100000000000000FC")
+
+    # 2. read_memory_words(0xE000ED00, 1) decodes hard-coded RX 00 CC 06 53 41 C2 0F 41
+    #    (additive sum 0x53) + status 00 CC 03 40 40 -> 41 C2 0F 41.
+    def _read_words_golden_responder(tx: bytes) -> bytes | None:
+        if tx == bytes.fromhex("00CC"):
+            return None
+        if tx == bytes.fromhex("09F92AE000ED000101"):
+            return bytes.fromhex("00CC065341C20F41")
+        if tx == bytes.fromhex("032323"):
+            return bytes.fromhex("00CC034040")
+        return None
+
+    async with MemoryTransport(on_write=_read_words_golden_responder) as transport:
+        data = await backend.read_memory_words(transport, 0xE000ED00, 1)
+        assert data == bytes.fromhex("41C20F41")
+
+    # 3. XOR checksum RX 00 CC 06 CD 41 C2 0F 41 raises FlashWriteError and host transmits 00 33 (NACK).
+    def _read_words_xor_checksum_responder(tx: bytes) -> bytes | None:
+        if tx == bytes.fromhex("09F92AE000ED000101"):
+            return bytes.fromhex("00CC06CD41C20F41")
+        return None
+
+    async with MemoryTransport(on_write=_read_words_xor_checksum_responder) as transport:
+        with pytest.raises(FlashWriteError, match="decode error"):
+            await backend.read_memory_words(transport, 0xE000ED00, 1)
+        assert transport.tx_history[-1] == bytes.fromhex("0033")

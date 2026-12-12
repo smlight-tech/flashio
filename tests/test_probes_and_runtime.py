@@ -554,5 +554,42 @@ async def test_spinel_skips_malformed_unsolicited_frames_and_golden_wire_tx() ->
 
     async with MemoryTransport() as tx:
         assert await SpinelProbe(timeout=0.1).enter_bootloader(tx) == 115200
-        assert tx.tx_history[0].startswith(b"\x7e\x80\x01\x03")
-        assert tx.tx_history[0].endswith(b"\x7e")
+        # Full HDLC-Lite frame: FLAG(7E) HDR(80) CMD_RESET(01) BOOTLOADER(03) CRC16-X.25(63 E1) FLAG(7E)
+        assert tx.tx_history[0] == bytes.fromhex("7e80010363e17e")
+
+
+async def test_mt_and_spinel_golden_rx_vectors() -> None:
+    """Independent raw-hex RX golden vectors (no encoder helpers or capability constants)."""
+    # 1. ZeroStack SYS_PING SRSP: SOF=FE LEN=02 CMD0=61(SRSP|SYS) CMD1=01(PING) CAPS=0x2001(LE: 01 20) FCS=43
+    zs_ping_rx = bytes.fromhex("fe026101012043")
+    async with MemoryTransport(on_write=lambda _tx: zs_ping_rx) as transport:
+        zs_res = await ZnpProbe(timeout=0.5).ping(transport)
+        assert transport.tx_history == [bytes.fromhex("fe00210120")]
+        assert zs_res.capabilities == 0x2001
+        assert zs_res.supports_zs_caps is True
+
+    # 2. Stock ZNP SYS_PING SRSP: SOF=FE LEN=02 CMD0=61 CMD1=01 CAPS=0x0001(LE: 01 00) FCS=63
+    stock_ping_rx = bytes.fromhex("fe026101010063")
+    async with MemoryTransport(on_write=lambda _tx: stock_ping_rx) as transport:
+        stock_res = await ZnpProbe(timeout=0.5).ping(transport)
+        assert transport.tx_history == [bytes.fromhex("fe00210120")]
+        assert stock_res.capabilities == 0x0001
+        assert stock_res.supports_zs_caps is False
+
+    # 3. Spinel PROP_VALUE_IS hard-coded HDLC frames (CRC-16/X.25 independently computed):
+    #   - tid=1 PROTOCOL_VERSION (4, 3): 7E 81 06 01 04 03 DB 0A 7E
+    #   - tid=2 NCP_VERSION "OPENTHREAD/1.4\0": 7E 82 06 02 4F50454E5448524541442F312E3400 9A D6 7E
+    spinel_replies = iter(
+        (
+            bytes.fromhex("7e8106010403db0a7e"),
+            bytes.fromhex("7e8206024f50454e5448524541442f312e34009ad67e"),
+        )
+    )
+    async with MemoryTransport(on_write=lambda _tx: next(spinel_replies, None)) as transport:
+        sp_res = await SpinelProbe(timeout=0.5).query(transport)
+        assert transport.tx_history == [
+            bytes.fromhex("7e810201c5b27e"),
+            bytes.fromhex("7e8202023a6f7e"),
+        ]
+        assert sp_res.protocol_version == (4, 3)
+        assert sp_res.ncp_version == "OPENTHREAD/1.4"

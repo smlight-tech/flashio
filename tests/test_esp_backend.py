@@ -134,21 +134,31 @@ class _FakeEspTarget:
         self.spi_set_flash_size: int | None = None
 
         self._regs: dict[int, int] = {}
+        self._blocks = 0
+        self._bs = 0
+        self._expect_seq = 0
         self._defl_offset = 0
         self._defl_buf = bytearray()
+        self._raw_active = False
         self._raw_offset = 0
         self._raw_size = 0
         self._raw_buf = bytearray()
+        self._mem_active = False
         self._mem_offset = 0
         self._mem_buf = bytearray()
         self._read_queue: list[bytes] = []
+        self._read_sent = 0
 
     def feed(self, tx: bytes) -> bytes | None:
         out = bytearray()
         for frame in self.deframer.feed(tx):
             # Stub READ_FLASH 4-byte LE ACK
             if self._read_queue and len(frame) == 4:
+                (acked,) = struct.unpack("<I", frame)
+                assert acked == self._read_sent, f"READ_FLASH ACK {acked} != cumulative sent {self._read_sent}"
                 nxt = self._read_queue.pop(0)
+                if self._read_queue:
+                    self._read_sent += len(nxt)
                 out.extend(slip_encode(nxt))
                 continue
 
@@ -156,6 +166,7 @@ class _FakeEspTarget:
                 continue
             direction, cmd, size, csum = struct.unpack_from("<BBHI", frame, 0)
             assert direction == 0x00
+            assert len(frame) == 8 + size
             payload = frame[8 : 8 + size]
             self.commands_seen.append(cmd)
 
@@ -189,6 +200,8 @@ class _FakeEspTarget:
                     self._regs[addr] = 0
                 out.extend(_esp_resp(cmd, stub=self.stub_active))
             elif cmd == int(EspCommand.SPI_ATTACH):
+                if not self.stub_active:
+                    assert payload == b"\x00" * 8
                 out.extend(_esp_resp(cmd, stub=self.stub_active))
             elif cmd == int(EspCommand.SPI_SET_PARAMS):
                 _fid, total_sz, _bs, _ss, _ps, _sm = struct.unpack("<IIIIII", payload)
@@ -199,12 +212,22 @@ class _FakeEspTarget:
                 self.baudrate_changes.append((new_b, old_b))
                 out.extend(_esp_resp(cmd, stub=self.stub_active))
             elif cmd == int(EspCommand.FLASH_DEFL_BEGIN):
-                _uncomp_sz, _blocks, _bs, offset = struct.unpack("<IIII", payload)
+                _uncomp_sz, blocks, bs, offset = struct.unpack("<IIII", payload)
+                assert blocks > 0 and bs > 0
+                self._blocks = blocks
+                self._bs = bs
+                self._expect_seq = 0
                 self._defl_offset = offset
                 self._defl_buf = bytearray()
                 out.extend(_esp_resp(cmd, stub=self.stub_active))
             elif cmd == int(EspCommand.FLASH_DEFL_DATA):
-                data_len, _seq, _, _ = struct.unpack_from("<IIII", payload, 0)
+                data_len, seq, z0, z1 = struct.unpack_from("<IIII", payload, 0)
+                assert seq == self._expect_seq
+                assert seq < self._blocks
+                assert z0 == 0 and z1 == 0
+                assert len(payload) == 16 + data_len
+                assert data_len <= self._bs
+                self._expect_seq += 1
                 block = payload[16 : 16 + data_len]
                 assert csum == esp_checksum(block)
                 if not self.stub_active:
@@ -213,23 +236,39 @@ class _FakeEspTarget:
                 self._defl_buf.extend(block)
                 out.extend(_esp_resp(cmd, stub=self.stub_active))
             elif cmd == int(EspCommand.FLASH_DEFL_END):
+                assert payload == b"\x01\x00\x00\x00"
+                assert self._expect_seq == self._blocks
                 raw = zlib.decompress(bytes(self._defl_buf))
                 self.flash[self._defl_offset : self._defl_offset + len(raw)] = raw
                 out.extend(_esp_resp(cmd, stub=self.stub_active))
             elif cmd == int(EspCommand.FLASH_BEGIN):
-                sz, _blocks, _bs, offset = struct.unpack("<IIII", payload)
+                sz, blocks, bs, offset = struct.unpack("<IIII", payload)
+                assert blocks > 0 and bs > 0
+                self._blocks = blocks
+                self._bs = bs
+                self._expect_seq = 0
+                self._raw_active = True
                 self._raw_offset = offset
                 self._raw_size = sz
                 self._raw_buf = bytearray()
                 out.extend(_esp_resp(cmd, stub=self.stub_active))
             elif cmd == int(EspCommand.FLASH_DATA):
-                data_len, _seq, _, _ = struct.unpack_from("<IIII", payload, 0)
+                data_len, seq, z0, z1 = struct.unpack_from("<IIII", payload, 0)
+                assert seq == self._expect_seq
+                assert seq < self._blocks
+                assert z0 == 0 and z1 == 0
+                assert len(payload) == 16 + data_len
+                assert data_len <= self._bs
+                self._expect_seq += 1
                 block = payload[16 : 16 + data_len]
                 assert csum == esp_checksum(block)
                 self._raw_buf.extend(block)
                 out.extend(_esp_resp(cmd, stub=self.stub_active))
             elif cmd == int(EspCommand.FLASH_END):
                 (stay,) = struct.unpack("<I", payload)
+                if self._raw_active:
+                    assert self._expect_seq == self._blocks
+                    self._raw_active = False
                 if self._raw_buf:
                     raw = bytes(self._raw_buf[: self._raw_size])
                     self.flash[self._raw_offset : self._raw_offset + len(raw)] = raw
@@ -247,18 +286,34 @@ class _FakeEspTarget:
                 md5_data = digest if self.stub_active else digest.hex().encode("ascii")
                 out.extend(_esp_resp(cmd, data=md5_data, stub=self.stub_active))
             elif cmd == int(EspCommand.MEM_BEGIN):
-                _sz, _blocks, _bs, offset = struct.unpack("<IIII", payload)
+                _sz, blocks, bs, offset = struct.unpack("<IIII", payload)
+                if self._mem_active:
+                    assert self._expect_seq == self._blocks
+                assert blocks > 0 and bs > 0
+                self._blocks = blocks
+                self._bs = bs
+                self._expect_seq = 0
+                self._mem_active = True
                 self._mem_offset = offset
                 self._mem_buf = bytearray()
                 out.extend(_esp_resp(cmd, stub=self.stub_active))
             elif cmd == int(EspCommand.MEM_DATA):
-                data_len, _seq, _, _ = struct.unpack_from("<IIII", payload, 0)
+                data_len, seq, z0, z1 = struct.unpack_from("<IIII", payload, 0)
+                assert seq == self._expect_seq
+                assert seq < self._blocks
+                assert z0 == 0 and z1 == 0
+                assert len(payload) == 16 + data_len
+                assert data_len <= self._bs
+                self._expect_seq += 1
                 block = payload[16 : 16 + data_len]
                 assert csum == esp_checksum(block)
                 self._mem_buf.extend(block)
                 out.extend(_esp_resp(cmd, stub=self.stub_active))
                 self.mem_uploads[self._mem_offset] = bytearray(self._mem_buf)
             elif cmd == int(EspCommand.MEM_END):
+                assert payload[:4] == b"\x00\x00\x00\x00"
+                assert self._expect_seq == self._blocks
+                self._mem_active = False
                 _no_entry, entry = struct.unpack("<II", payload)
                 self.stub_entry = entry
                 out.extend(_esp_resp(cmd, stub=self.stub_active))
@@ -281,8 +336,10 @@ class _FakeEspTarget:
                 if self.corrupt_read_md5:
                     digest = bytes([digest[0] ^ 0x01]) + digest[1:]
                 self._read_queue = [*chunks, digest]
+                first = self._read_queue.pop(0)
+                self._read_sent = len(first)
                 out.extend(_esp_resp(cmd, stub=self.stub_active))
-                out.extend(slip_encode(self._read_queue.pop(0)))
+                out.extend(slip_encode(first))
             elif cmd == int(EspCommand.RUN_USER_CODE):
                 self.reset_called = True
                 out.extend(_esp_resp(cmd, stub=self.stub_active))
@@ -418,6 +475,11 @@ async def test_esp_backend_ram_stub_read_memory_and_erase_region() -> None:
         info = await backend.identify(tx)
         assert info.metadata["stub"] == "true"
         assert target_sim.stub_entry == 0x40378004
+        assert target_sim.mem_uploads == {
+            0x40378000: bytearray(b"\xaa" * 512),
+            0x3FC88000: bytearray(b"\xbb" * 64),
+        }
+        assert bytes.fromhex("c0 00 06 08 00 00 00 00 00 00 00 00 00 04 80 37 40 c0") in tx.tx_bytes()
 
         got = await backend.read_memory(
             tx,
@@ -491,12 +553,13 @@ async def test_esp_backend_validation_error_paths_and_reset_fallback() -> None:
         with pytest.raises(BootloaderEntryError, match="failed to answer SYNC"):
             await backend.connect(silent)
 
-    # Unknown chip magic -> BootloaderEntryError
+    # Unknown chip magic -> BootloaderEntryError (must not probe GET_SECURITY_INFO for non-zero magic)
     unknown_sim = _FakeEspTarget(magic=0xDEADBEEF)
     async with MemoryTransport(on_write=unknown_sim.feed) as tx:
         await backend.connect(tx)
         with pytest.raises(BootloaderEntryError, match="Unknown ESP chip detect magic"):
             await backend.identify(tx)
+    assert int(EspCommand.GET_SECURITY_INFO) not in unknown_sim.commands_seen
 
     # Non-zero status on SPI_SET_PARAMS -> BootloaderEntryError
     fail_sim = _FakeEspTarget(magic=0x00000009, fail_cmd=int(EspCommand.SPI_SET_PARAMS))
@@ -672,3 +735,148 @@ async def test_esp_get_security_info_chip_id_fallback() -> None:
         await backend.connect(tx)
         with pytest.raises(BootloaderEntryError, match="GET_SECURITY_INFO failed"):
             await backend.identify(tx)
+
+
+async def test_esp_stub_change_baudrate_passes_old_baud() -> None:
+    stub = StubImage(
+        text=b"\xaa" * 512,
+        text_start=0x40378000,
+        data=b"\xbb" * 64,
+        data_start=0x3FC88000,
+        entry=0x40378004,
+    )
+    sim = _FakeEspTarget(magic=0x00000009)
+    backend = EspBackend(
+        sync_timeout=0.2,
+        command_timeout=0.5,
+        stub=stub,
+        flash_baudrate=921600,
+    )
+
+    async with MemoryTransport(baudrate=115200, on_write=sim.feed) as tx:
+        await backend.connect(tx)
+        assert sim.stub_active is True
+        assert tx.baudrate == 921600
+        assert sim.baudrate_changes == [(921600, 115200)]
+
+        await backend.change_baudrate(tx, 460800)
+        assert tx.baudrate == 460800
+        assert sim.baudrate_changes == [(921600, 115200), (460800, 921600)]
+
+
+@pytest.mark.parametrize(
+    ("sec_payload", "expected_chip", "error_match"),
+    [
+        pytest.param(
+            b"\x00" * 12,
+            None,
+            "GET_SECURITY_INFO omitted chip_id",
+            id="12b-omitted-chip-id",
+        ),
+        pytest.param(
+            b"\x00" * 12 + struct.pack("<I", 9),
+            "ESP32-S3",
+            None,
+            id="16b-esp32-s3",
+        ),
+        pytest.param(
+            b"\x00" * 12 + struct.pack("<II", 0xFFFFFFFF, 0),
+            None,
+            "Unsupported ESP chip_id 0xFFFFFFFF",
+            id="20b-unsupported-chip-id",
+        ),
+        pytest.param(
+            b"\x00" * 12 + struct.pack("<II", 5, 3),
+            None,
+            "SPI flash JEDEC RDID register map not defined for 'ESP32-C3'",
+            id="20b-esp32-c3-no-spi1-map",
+        ),
+        pytest.param(
+            b"\x00" * 8,
+            None,
+            "GET_SECURITY_INFO failed:.*payload too short",
+            id="8b-payload-too-short",
+        ),
+    ],
+)
+async def test_esp_get_security_info_payload_variants(
+    sec_payload: bytes,
+    expected_chip: str | None,
+    error_match: str | None,
+) -> None:
+    sim = _FakeEspTarget(magic=0x00000000, jedec_id=0x1840EF, security_info_payload=sec_payload)
+    backend = EspBackend(sync_timeout=0.2, command_timeout=0.5)
+    async with MemoryTransport(on_write=sim.feed) as tx:
+        await backend.connect(tx)
+        if error_match is not None:
+            with pytest.raises(BootloaderEntryError, match=error_match):
+                await backend.identify(tx)
+        else:
+            info = await backend.identify(tx)
+            assert info.chip_name == expected_chip
+            assert info.flash_size == 16 * 1024 * 1024
+            assert info.metadata["chip_id"] == "0x0009"
+
+
+async def test_esp_slip_independent_golden_wire_vectors() -> None:
+    # Hard-coded independent SLIP TX/RX vectors (no slip_encode or esp_checksum calls).
+    # SYNC (0x08): dir=00 cmd=08 size=0x0024 csum=0x00000000 + 07 07 12 20 + 0x55 * 32
+    expected_sync_tx = bytes.fromhex("c0 00 08 24 00 00 00 00 00 07 07 12 20" + " 55" * 32 + " c0")
+    rom_sync_rx = bytes.fromhex("c0 01 08 04 00 00 00 00 00 00 00 00 00 c0")
+
+    # READ_REG (0x0A) for 0x40001000 -> ROM response with value=0x00000009 (ESP32-S3 magic)
+    expected_read_reg_tx = bytes.fromhex("c0 00 0a 04 00 00 00 00 00 00 10 00 40 c0")
+    rom_read_reg_rx = bytes.fromhex("c0 01 0a 04 00 09 00 00 00 00 00 00 00 c0")
+
+    # Uncompressed FLASH_BEGIN (0x02) / FLASH_DATA (0x03) / FLASH_END (0x04) for 4-byte block 11 22 33 44.
+    # Hand-computed checksum with literal seed 0xEF:
+    #   0xEF ^ 0x11 = 0xFE; 0xFE ^ 0x22 = 0xDC; 0xDC ^ 0x33 = 0xEF; 0xEF ^ 0x44 = 0xAB
+    # Header checksum field on wire (uint32 LE): ab 00 00 00.
+    expected_flash_begin_tx = bytes.fromhex(
+        "c0 00 02 10 00 00 00 00 00 04 00 00 00 01 00 00 00 04 00 00 00 00 00 01 00 c0"
+    )
+    rom_flash_begin_rx = bytes.fromhex("c0 01 02 04 00 00 00 00 00 00 00 00 00 c0")
+
+    expected_flash_data_tx = bytes.fromhex(
+        "c0 00 03 14 00 ab 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 11 22 33 44 c0"
+    )
+    rom_flash_data_rx = bytes.fromhex("c0 01 03 04 00 00 00 00 00 00 00 00 00 c0")
+
+    expected_flash_end_tx = bytes.fromhex("c0 00 04 04 00 00 00 00 00 01 00 00 00 c0")
+    rom_flash_end_rx = bytes.fromhex("c0 01 04 04 00 00 00 00 00 00 00 00 00 c0")
+
+    script = [
+        (expected_sync_tx, rom_sync_rx),
+        (expected_read_reg_tx, rom_read_reg_rx),
+        (expected_flash_begin_tx, rom_flash_begin_rx),
+        (expected_flash_data_tx, rom_flash_data_rx),
+        (expected_flash_end_tx, rom_flash_end_rx),
+    ]
+    step = 0
+
+    def _on_write(data: bytes) -> bytes:
+        nonlocal step
+        assert step < len(script), f"Unexpected extra TX frame at step {step}: {data.hex()}"
+        exp_tx, reply = script[step]
+        assert data == exp_tx, f"Step {step} TX mismatch:\n  got: {data.hex()}\n  exp: {exp_tx.hex()}"
+        step += 1
+        return reply
+
+    backend = EspBackend(
+        sync_timeout=0.2,
+        command_timeout=0.5,
+        erase_timeout=0.5,
+        compressed=False,
+        block_size=4,
+        allow_default_stub=False,
+    )
+    target = TargetInfo(backend="esp", chip_name="ESP32-S3", flash_size=256 * 1024, metadata={"chip_id": "0x0009"})
+    image = FirmwareImage.from_bytes(bytes.fromhex("11 22 33 44"), format=FirmwareFormat.RAW_BIN, base_address=0x10000)
+
+    async with MemoryTransport(on_write=_on_write) as tx:
+        await backend.connect(tx)
+        reg_val = await backend.read_reg(tx, 0x40001000)
+        assert reg_val == 0x00000009
+        await backend.write(tx, target, image)
+
+    assert step == len(script)
