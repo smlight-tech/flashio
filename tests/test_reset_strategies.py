@@ -1,0 +1,1143 @@
+# Copyright (c) 2026 SMLIGHT
+# SPDX-License-Identifier: Apache-2.0
+
+"""Tests for DTR/RTS, BSL2 flip-flop, and Linux gpiod bootloader reset strategies."""
+
+from __future__ import annotations
+
+import asyncio
+import builtins
+import errno
+import sys
+import types
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from flashio import (
+    SLZB07_GPIO_PATTERN,
+    SMHUB_CC_PROFILE,
+    SMHUB_EFR_PROFILE,
+    SMHUB_PROFILES,
+    SMHUB_USER_PROFILE,
+    BoardProfile,
+    BootloaderEntryError,
+    Bsl2ResetStrategy,
+    Cp210xGpioResetStrategy,
+    DtrRtsResetStrategy,
+    GpiodResetStrategy,
+    GpioPattern,
+    GpioStep,
+    MemoryTransport,
+    NamedGpiodResetStrategy,
+    ResetStrategy,
+    TcpTransport,
+    TransportError,
+    WireTapTransport,
+    find_gpio_lines_by_name,
+    find_gpiochip_by_label,
+    find_gpiochip_for_serial_port,
+    make_active_low_boot_pattern,
+)
+from flashio.reset import GpiodMultiChipReset, find_gpio_line_by_name
+
+
+class _RecordingSerialTransport(MemoryTransport):
+    """MemoryTransport recording exact interleaved set_lines/clear_rx events."""
+
+    def __init__(
+        self,
+        events: list[tuple[Any, ...]],
+        *,
+        fail_on_call: int | None = None,
+        fail_exc: Exception | None = None,
+    ) -> None:
+        super().__init__()
+        self._events = events
+        self._fail_on_call = fail_on_call
+        self._fail_exc = fail_exc
+        self._line_calls = 0
+
+    async def set_lines(self, *, dtr: bool | None = None, rts: bool | None = None) -> None:
+        self._line_calls += 1
+        self._events.append(("set_lines", dtr, rts))
+        if self._fail_on_call is not None and self._line_calls == self._fail_on_call:
+            assert self._fail_exc is not None
+            raise self._fail_exc
+        await super().set_lines(dtr=dtr, rts=rts)
+
+    async def clear_rx(self) -> None:
+        self._events.append(("clear_rx",))
+        await super().clear_rx()
+
+
+async def test_dtr_rts_reset_interleaved_ordering_all_modes(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[tuple[Any, ...]] = []
+
+    async def _fake_sleep(delay: float) -> None:
+        events.append(("sleep", delay))
+
+    monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
+
+    # Standard: DTR=BSL (active low -> True asserts), RTS=RESET.
+    events.clear()
+    async with _RecordingSerialTransport(events) as tx:
+        tx.feed_rx(b"stale-boot-garbage")
+        strategy = DtrRtsResetStrategy(reset_delay_s=0.05, hold_delay_s=0.2, settle_delay_s=0.1)
+        await strategy.invoke(tx)
+        assert events == [
+            ("set_lines", True, True),
+            ("sleep", 0.05),
+            ("set_lines", None, False),
+            ("sleep", 0.2),
+            ("set_lines", False, None),
+            ("sleep", 0.1),
+            ("clear_rx",),
+        ]
+        with pytest.raises(TimeoutError):
+            await tx.read(1, timeout=0.01)
+
+    # Active-high BSL: DTR=False asserts BSL, DTR=True releases.
+    events.clear()
+    async with _RecordingSerialTransport(events) as tx:
+        strategy = DtrRtsResetStrategy(
+            dtr_active_high=True,
+            reset_delay_s=0.05,
+            hold_delay_s=0.2,
+            settle_delay_s=0.1,
+        )
+        await strategy.invoke(tx)
+        assert events == [
+            ("set_lines", False, True),
+            ("sleep", 0.05),
+            ("set_lines", None, False),
+            ("sleep", 0.2),
+            ("set_lines", True, None),
+            ("sleep", 0.1),
+            ("clear_rx",),
+        ]
+
+    # Inverted pins: RTS=BSL, DTR=RESET.
+    events.clear()
+    async with _RecordingSerialTransport(events) as tx:
+        strategy = DtrRtsResetStrategy(
+            inverted=True,
+            reset_delay_s=0.05,
+            hold_delay_s=0.2,
+            settle_delay_s=0.1,
+        )
+        await strategy.invoke(tx)
+        assert events == [
+            ("set_lines", True, True),
+            ("sleep", 0.05),
+            ("set_lines", False, None),
+            ("sleep", 0.2),
+            ("set_lines", None, False),
+            ("sleep", 0.1),
+            ("clear_rx",),
+        ]
+
+
+async def test_bsl2_flip_flop_reset_interleaved_ordering(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[tuple[Any, ...]] = []
+
+    async def _fake_sleep(delay: float) -> None:
+        events.append(("sleep", delay))
+
+    monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
+
+    events.clear()
+    async with _RecordingSerialTransport(events) as tx:
+        tx.feed_rx(b"junk")
+        strategy = Bsl2ResetStrategy(pre_delay_s=0.1, hold_delay_s=0.2, settle_delay_s=0.1)
+        await strategy.invoke(tx)
+        assert events == [
+            ("set_lines", False, True),
+            ("sleep", 0.1),
+            ("set_lines", True, False),
+            ("sleep", 0.2),
+            ("set_lines", False, None),
+            ("sleep", 0.1),
+            ("clear_rx",),
+        ]
+        with pytest.raises(TimeoutError):
+            await tx.read(1, timeout=0.01)
+
+    events.clear()
+    async with _RecordingSerialTransport(events) as tx:
+        strategy = Bsl2ResetStrategy(inverted=True, pre_delay_s=0.1, hold_delay_s=0.2, settle_delay_s=0.1)
+        await strategy.invoke(tx)
+        assert events == [
+            ("set_lines", True, False),
+            ("sleep", 0.1),
+            ("set_lines", False, True),
+            ("sleep", 0.2),
+            ("set_lines", None, False),
+            ("sleep", 0.1),
+            ("clear_rx",),
+        ]
+
+
+async def test_dtr_rts_and_bsl2_mid_sequence_errors_map_to_bootloader_entry_error() -> None:
+    assert DtrRtsResetStrategy().reset_delay_s == 0.05
+
+    for exc in (TransportError("line write failed"), OSError("TIOCMSET failed")):
+        events: list[tuple[Any, ...]] = []
+        async with _RecordingSerialTransport(events, fail_on_call=2, fail_exc=exc) as tx:
+            with pytest.raises(BootloaderEntryError, match="DTR/RTS bootloader reset failed"):
+                await DtrRtsResetStrategy(reset_delay_s=0.0, hold_delay_s=0.0, settle_delay_s=0.0).invoke(tx)
+            # finally block releases BSL and RESET lines after mid-sequence error.
+            assert events[-1] == ("set_lines", False, False)
+
+        events = []
+        async with _RecordingSerialTransport(events, fail_on_call=2, fail_exc=exc) as tx:
+            with pytest.raises(BootloaderEntryError, match="BSL2 flip-flop bootloader reset failed"):
+                await Bsl2ResetStrategy(pre_delay_s=0.0, hold_delay_s=0.0, settle_delay_s=0.0).invoke(tx)
+            assert events[-1] == ("set_lines", False, False)
+
+
+async def test_dtr_rts_and_bsl2_cancellation_releases_lines() -> None:
+    events: list[tuple[Any, ...]] = []
+    async with _RecordingSerialTransport(events) as tx:
+        strategy = DtrRtsResetStrategy(reset_delay_s=10.0, hold_delay_s=0.0, settle_delay_s=0.0)
+        task = asyncio.create_task(strategy.invoke(tx))
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert events[-1] == ("set_lines", False, False)
+
+    events.clear()
+    async with _RecordingSerialTransport(events) as tx:
+        task = asyncio.create_task(Bsl2ResetStrategy(pre_delay_s=10.0, hold_delay_s=0.0, settle_delay_s=0.0).invoke(tx))
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert events[-1] == ("set_lines", False, False)
+
+
+async def test_dtr_rts_and_bsl2_reject_non_serial_transport_and_bad_delays() -> None:
+    tcp = TcpTransport("127.0.0.1", 6638)
+    with pytest.raises(BootloaderEntryError, match="SerialControl"):
+        await DtrRtsResetStrategy(hold_delay_s=0.0, settle_delay_s=0.0).invoke(tcp)
+    with pytest.raises(BootloaderEntryError, match="SerialControl"):
+        await Bsl2ResetStrategy(pre_delay_s=0.0, hold_delay_s=0.0, settle_delay_s=0.0).invoke(tcp)
+
+    with pytest.raises(ValueError, match="hold_delay_s"):
+        DtrRtsResetStrategy(hold_delay_s=-0.1)
+    with pytest.raises(ValueError, match="pre_delay_s"):
+        Bsl2ResetStrategy(pre_delay_s=True)
+
+
+def _make_fake_gpiod(recorded: dict[str, Any], *, fail_os_error: bool = False) -> types.ModuleType:
+    line_ns = types.SimpleNamespace(
+        Direction=types.SimpleNamespace(OUTPUT="OUTPUT"),
+        Value=lambda v: "ACTIVE" if v else "INACTIVE",
+    )
+
+    class _LineSettings:
+        def __init__(self, *, direction: str, output_value: str) -> None:
+            self.direction = direction
+            self.output_value = output_value
+
+    class _Request:
+        def __enter__(self) -> _Request:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            recorded["closed"] = True
+
+        def set_values(self, values: Mapping[int, str]) -> None:
+            recorded.setdefault("updates", []).append(dict(values))
+
+    def _request_lines(*, path: str, consumer: str, config: Mapping[int, _LineSettings]) -> _Request:
+        if fail_os_error:
+            raise OSError("No such device")
+        recorded["path"] = path
+        recorded["consumer"] = consumer
+        recorded["initial"] = {pin: (cfg.direction, cfg.output_value) for pin, cfg in config.items()}
+        return _Request()
+
+    class _FakeGpiodModule(types.ModuleType):
+        line = line_ns
+        LineSettings = _LineSettings
+        request_lines = staticmethod(_request_lines)
+
+    return _FakeGpiodModule("gpiod")
+
+
+async def test_gpiod_reset_strategy_executes_patterns_and_steps(monkeypatch: pytest.MonkeyPatch) -> None:
+    recorded: dict[str, Any] = {}
+    monkeypatch.setitem(sys.modules, "gpiod", _make_fake_gpiod(recorded))
+
+    steps = (
+        GpioPattern(pins={11: True, 12: True}, delay_s=0.0),
+        GpioPattern(pins={11: False, 12: False}, delay_s=0.0),
+        GpioStep(line=11, value=True, delay_s=0.0),
+        GpioStep(line=12, value=True, delay_s=0.0),
+    )
+    strategy = GpiodResetStrategy("gpiochip2", steps, consumer="test-flashio", settle_delay_s=0.0)
+
+    async with MemoryTransport() as tx:
+        tx.feed_rx(b"noise")
+        await strategy.invoke(tx)
+        with pytest.raises(TimeoutError):
+            await tx.read(1, timeout=0.01)
+
+    assert recorded["path"] == "/dev/gpiochip2"
+    assert recorded["consumer"] == "test-flashio"
+    assert recorded["initial"] == {11: ("OUTPUT", "ACTIVE"), 12: ("OUTPUT", "ACTIVE")}
+    assert recorded["updates"] == [
+        {11: "INACTIVE", 12: "INACTIVE"},
+        {11: "ACTIVE"},
+        {12: "ACTIVE"},
+    ]
+    assert recorded["closed"] is True
+
+
+async def test_gpiod_reset_strategy_errors_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Missing gpiod dependency -> BootloaderEntryError.
+    real_import = builtins.__import__
+
+    def _block_gpiod(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "gpiod":
+            raise ModuleNotFoundError("No module named 'gpiod'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.delitem(sys.modules, "gpiod", raising=False)
+    monkeypatch.setattr(builtins, "__import__", _block_gpiod)
+    async with MemoryTransport() as tx:
+        with pytest.raises(BootloaderEntryError, match="flashio\\[gpio\\]"):
+            await GpiodResetStrategy("/dev/gpiochip1", [GpioStep(11, True)], settle_delay_s=0.0).invoke(tx)
+
+    # gpiod v1 (lacking request_lines) -> BootloaderEntryError.
+    monkeypatch.setattr(builtins, "__import__", real_import)
+    monkeypatch.setitem(sys.modules, "gpiod", types.ModuleType("gpiod"))
+    async with MemoryTransport() as tx:
+        with pytest.raises(BootloaderEntryError, match="gpiod v2"):
+            await GpiodResetStrategy("/dev/gpiochip1", [GpioStep(11, True)], settle_delay_s=0.0).invoke(tx)
+
+    # OSError from gpiod -> BootloaderEntryError.
+    monkeypatch.setitem(sys.modules, "gpiod", _make_fake_gpiod({}, fail_os_error=True))
+    async with MemoryTransport() as tx:
+        with pytest.raises(BootloaderEntryError, match="/dev/gpiochip9"):
+            await GpiodResetStrategy("/dev/gpiochip9", [GpioStep(11, True)], settle_delay_s=0.0).invoke(tx)
+
+    # Inter-step delays are driven by cancellable asyncio.sleep and release the GPIO request on cancel.
+    cancel_recorded: dict[str, Any] = {}
+    monkeypatch.setitem(sys.modules, "gpiod", _make_fake_gpiod(cancel_recorded))
+    async with MemoryTransport() as tx:
+        strategy = GpiodResetStrategy(
+            "gpiochip2",
+            [
+                GpioPattern(pins={11: True, 12: True}, delay_s=10.0),
+                GpioPattern(pins={11: False, 12: False}, delay_s=0.0),
+            ],
+            settle_delay_s=0.0,
+        )
+        task = asyncio.create_task(strategy.invoke(tx))
+        async with asyncio.timeout(1.0):
+            while "initial" not in cancel_recorded:
+                await asyncio.sleep(0.005)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert cancel_recorded["closed"] is True
+
+    # Constructor validation.
+    with pytest.raises(ValueError, match="non-empty"):
+        GpiodResetStrategy("", [GpioStep(11, True)])
+    with pytest.raises(ValueError, match="at least one"):
+        GpiodResetStrategy("gpiochip0", [])
+    with pytest.raises(ValueError, match="explicit initial states"):
+        GpiodResetStrategy("gpiochip0", [GpioStep(11, True), GpioStep(12, True)])
+    with pytest.raises(ValueError, match="GPIO line"):
+        GpioStep(-1, True)
+    with pytest.raises(ValueError, match="non-empty"):
+        GpioPattern({})
+
+
+def _make_fake_gpiod_with_chips(
+    recorded: dict[str, Any],
+    chip_labels: Mapping[str, str],
+    *,
+    fail_label_paths: set[str] | None = None,
+) -> types.ModuleType:
+    line_ns = types.SimpleNamespace(
+        Direction=types.SimpleNamespace(OUTPUT="OUTPUT", INPUT="INPUT"),
+        Value=lambda v: "ACTIVE" if v else "INACTIVE",
+    )
+
+    class _LineSettings:
+        def __init__(self, *, direction: str, output_value: str | None = None) -> None:
+            self.direction = direction
+            self.output_value = output_value
+
+    class _Chip:
+        def __init__(self, path: str) -> None:
+            self._path = path
+
+        def __enter__(self) -> _Chip:
+            if fail_label_paths and self._path in fail_label_paths:
+                raise OSError(f"Cannot open {self._path}")
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+        def get_info(self) -> Any:
+            if self._path not in chip_labels:
+                raise OSError(f"Unknown chip {self._path}")
+            return types.SimpleNamespace(label=chip_labels[self._path])
+
+    class _Request:
+        def __enter__(self) -> _Request:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            recorded["closed"] = True
+
+        def set_values(self, values: Mapping[int, str]) -> None:
+            recorded.setdefault("updates", []).append(dict(values))
+
+        def reconfigure_lines(self, config: Mapping[int, _LineSettings]) -> None:
+            recorded["reconfigured"] = {pin: cfg.direction for pin, cfg in config.items()}
+
+    def _request_lines(*, path: str, consumer: str, config: Mapping[int, _LineSettings]) -> _Request:
+        recorded["path"] = path
+        recorded["consumer"] = consumer
+        recorded["initial"] = {pin: (cfg.direction, cfg.output_value) for pin, cfg in config.items()}
+        return _Request()
+
+    class _FakeGpiodModule(types.ModuleType):
+        line = line_ns
+        LineSettings = _LineSettings
+        Chip = _Chip
+        request_lines = staticmethod(_request_lines)
+
+    return _FakeGpiodModule("gpiod")
+
+
+def _build_fake_cp210x_sysfs(
+    tmp_path: Path,
+    sticks: list[tuple[str, str, str]],
+) -> tuple[Path, Path, dict[str, Path]]:
+    """Build synthetic /sys and /dev trees for multiple CP2102N sticks.
+
+    Each entry in *sticks* is ``(tty_name, by_id_name, gpiochip_name)``.
+    """
+    sysfs = tmp_path / "sys"
+    dev = tmp_path / "dev"
+    by_id_dir = dev / "serial" / "by-id"
+    by_id_dir.mkdir(parents=True)
+
+    by_id_paths: dict[str, Path] = {}
+    for index, (tty_name, by_id_name, gpiochip_name) in enumerate(sticks, start=1):
+        usb_if = sysfs / "devices" / "usb1" / f"1-{index}" / f"1-{index}:1.0"
+        tty_dev = usb_if / tty_name
+        tty_dev.mkdir(parents=True)
+        (usb_if / gpiochip_name).mkdir()
+        # Also create legacy sysfs gpio/gpiochipNNN to ensure we pick the chardev gpiochipN.
+        (usb_if / "gpio" / f"gpiochip{800 + index}").mkdir(parents=True)
+
+        class_tty = sysfs / "class" / "tty" / tty_name
+        class_tty.mkdir(parents=True)
+        (class_tty / "device").symlink_to(tty_dev)
+
+        tty_node = dev / tty_name
+        tty_node.touch()
+        (dev / gpiochip_name).touch()
+
+        by_id = by_id_dir / by_id_name
+        by_id.symlink_to(tty_node)
+        by_id_paths[tty_name] = by_id
+
+    return sysfs, dev, by_id_paths
+
+
+async def test_cp210x_gpio_reset_isolates_target_stick_among_multiple(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sysfs, dev, by_id = _build_fake_cp210x_sysfs(
+        tmp_path,
+        [
+            ("ttyUSB0", "usb-SMLIGHT_SLZB-07Mg24_AAA-if00-port0", "gpiochip3"),
+            ("ttyUSB1", "usb-SMLIGHT_SLZB-07p7_BBB-if00-port0", "gpiochip4"),
+        ],
+    )
+    recorded: dict[str, Any] = {}
+    monkeypatch.setitem(
+        sys.modules,
+        "gpiod",
+        _make_fake_gpiod_with_chips(
+            recorded,
+            {
+                str(dev / "gpiochip3"): "cp210x",
+                str(dev / "gpiochip4"): "cp210x",
+            },
+        ),
+    )
+
+    # 1. Explicit by-id port isolates gpiochip4 (stick 2), never touching gpiochip3.
+    fast_pattern = tuple(GpioPattern(pins=step.pins, delay_s=0.0) for step in SLZB07_GPIO_PATTERN)
+    strategy = Cp210xGpioResetStrategy(
+        port=by_id["ttyUSB1"],
+        steps=fast_pattern,
+        settle_delay_s=0.0,
+        sysfs_root=sysfs,
+        dev_root=dev,
+    )
+    assert isinstance(strategy, ResetStrategy)
+    async with MemoryTransport() as tx:
+        tx.feed_rx(b"stale")
+        await strategy.invoke(tx)
+        with pytest.raises(TimeoutError):
+            await tx.read(1, timeout=0.01)
+
+    assert recorded["path"] == str(dev / "gpiochip4")
+    assert recorded["initial"] == {4: ("OUTPUT", "ACTIVE"), 5: ("OUTPUT", "ACTIVE")}
+    assert recorded["updates"] == [
+        {4: "INACTIVE", 5: "INACTIVE"},
+        {4: "ACTIVE", 5: "INACTIVE"},
+        {4: "ACTIVE", 5: "ACTIVE"},
+    ]
+    assert recorded["reconfigured"] == {4: "INPUT", 5: "INPUT"}
+    assert recorded["closed"] is True
+
+    # 2. Auto-detects serial port from transport.url (even wrapped in WireTapTransport).
+    recorded2: dict[str, Any] = {}
+    monkeypatch.setitem(
+        sys.modules,
+        "gpiod",
+        _make_fake_gpiod_with_chips(
+            recorded2,
+            {
+                str(dev / "gpiochip3"): "cp210x",
+                str(dev / "gpiochip4"): "cp210x",
+            },
+        ),
+    )
+
+    class _UrlMemoryTransport(MemoryTransport):
+        def __init__(self, url: str) -> None:
+            super().__init__()
+            self.url = url
+
+    auto_strategy = Cp210xGpioResetStrategy(
+        steps=fast_pattern,
+        settle_delay_s=0.0,
+        sysfs_root=sysfs,
+        dev_root=dev,
+    )
+    async with WireTapTransport(_UrlMemoryTransport(str(by_id["ttyUSB0"]))) as tapped:
+        await auto_strategy.invoke(tapped)
+
+    assert recorded2["path"] == str(dev / "gpiochip3")
+    assert recorded2["reconfigured"] == {4: "INPUT", 5: "INPUT"}
+
+    # 3. Ambiguous multi-stick lookup with no port or chip fails fast instead of guessing.
+    with pytest.raises(BootloaderEntryError, match="Multiple 'cp210x' gpiochip devices found"):
+        async with MemoryTransport() as tx:
+            await auto_strategy.invoke(tx)
+
+
+async def test_cp210x_gpio_reset_label_fallback_and_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sysfs, dev, by_id = _build_fake_cp210x_sysfs(
+        tmp_path,
+        [("ttyUSB0", "usb-SMLIGHT_SLZB-07Mg24_AAA-if00-port0", "gpiochip3")],
+    )
+    # Also create a non-cp210x platform gpiochip0.
+    (dev / "gpiochip0").touch()
+    recorded: dict[str, Any] = {}
+    monkeypatch.setitem(
+        sys.modules,
+        "gpiod",
+        _make_fake_gpiod_with_chips(
+            recorded,
+            {
+                str(dev / "gpiochip0"): "platform-gpio",
+                str(dev / "gpiochip3"): "cp210x",
+            },
+        ),
+    )
+
+    # Unique label lookup succeeds when exactly one cp210x chip exists.
+    assert find_gpiochip_by_label("cp210x", dev_root=dev) == str(dev / "gpiochip3")
+    assert find_gpiochip_for_serial_port(by_id["ttyUSB0"], sysfs_root=sysfs, dev_root=dev) == str(dev / "gpiochip3")
+
+    fast_pattern = tuple(GpioPattern(pins=step.pins, delay_s=0.0) for step in SLZB07_GPIO_PATTERN)
+    strategy = Cp210xGpioResetStrategy(
+        steps=fast_pattern,
+        settle_delay_s=0.0,
+        sysfs_root=sysfs,
+        dev_root=dev,
+    )
+    async with MemoryTransport() as tx:
+        await strategy.invoke(tx)
+    assert recorded["path"] == str(dev / "gpiochip3")
+
+    # Explicit chip override bypasses sysfs/label lookup.
+    recorded_explicit: dict[str, Any] = {}
+    monkeypatch.setitem(
+        sys.modules,
+        "gpiod",
+        _make_fake_gpiod_with_chips(recorded_explicit, {str(dev / "gpiochip3"): "cp210x"}),
+    )
+    explicit = Cp210xGpioResetStrategy(
+        chip=str(dev / "gpiochip3"),
+        steps=fast_pattern,
+        settle_delay_s=0.0,
+    )
+    async with MemoryTransport() as tx:
+        await explicit.invoke(tx)
+    assert recorded_explicit["path"] == str(dev / "gpiochip3")
+
+    # Label mismatch on the port's gpiochip fails fast.
+    monkeypatch.setitem(
+        sys.modules,
+        "gpiod",
+        _make_fake_gpiod_with_chips({}, {str(dev / "gpiochip3"): "ftdi"}),
+    )
+    mismatch = Cp210xGpioResetStrategy(
+        port=by_id["ttyUSB0"],
+        steps=fast_pattern,
+        settle_delay_s=0.0,
+        sysfs_root=sysfs,
+        dev_root=dev,
+    )
+    async with MemoryTransport() as tx:
+        with pytest.raises(BootloaderEntryError, match="expected 'cp210x'"):
+            await mismatch.invoke(tx)
+
+    # No matching cp210x chip -> BootloaderEntryError.
+    with pytest.raises(BootloaderEntryError, match="No 'cp210x' gpiochip device found"):
+        find_gpiochip_by_label("cp210x", dev_root=dev)
+
+    # Missing sysfs entry for nonexistent tty -> BootloaderEntryError.
+    with pytest.raises(BootloaderEntryError, match="No sysfs tty device found"):
+        find_gpiochip_for_serial_port("/dev/ttyUSB99", sysfs_root=sysfs, dev_root=dev)
+
+    # slzb07() factory and constructor validation.
+    slzb07 = Cp210xGpioResetStrategy.slzb07(port="/dev/ttyUSB0")
+    assert slzb07.steps == SLZB07_GPIO_PATTERN
+    assert slzb07.port == "/dev/ttyUSB0"
+    with pytest.raises(ValueError, match="non-empty"):
+        Cp210xGpioResetStrategy(chip="")
+    with pytest.raises(ValueError, match="non-empty"):
+        Cp210xGpioResetStrategy(port="")
+    with pytest.raises(ValueError, match="non-empty"):
+        Cp210xGpioResetStrategy(chip_label="")
+    with pytest.raises(ValueError, match="non-empty"):
+        find_gpiochip_by_label("")
+    with pytest.raises(BootloaderEntryError, match="non-empty"):
+        find_gpiochip_for_serial_port("")
+
+
+def _make_fake_gpiod_with_named_lines(
+    recorded: dict[str, Any],
+    chip_lines: Mapping[str, Mapping[str, int]],
+) -> types.ModuleType:
+    line_ns = types.SimpleNamespace(
+        Direction=types.SimpleNamespace(OUTPUT="OUTPUT", INPUT="INPUT"),
+        Value=lambda v: "ACTIVE" if v else "INACTIVE",
+    )
+
+    class _LineSettings:
+        def __init__(self, *, direction: str, output_value: str | None = None) -> None:
+            self.direction = direction
+            self.output_value = output_value
+
+    class _Chip:
+        def __init__(self, path: str) -> None:
+            self._path = path
+
+        def __enter__(self) -> _Chip:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+        def line_offset_from_id(self, name: str) -> int:
+            lines = chip_lines.get(self._path, {})
+            if name not in lines:
+                raise ValueError(f"Line {name!r} not found on {self._path}")
+            return lines[name]
+
+    class _Request:
+        def __enter__(self) -> _Request:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            recorded["closed"] = True
+
+        def set_values(self, values: Mapping[int, str]) -> None:
+            recorded.setdefault("updates", []).append(dict(values))
+
+        def reconfigure_lines(self, config: Mapping[int, _LineSettings]) -> None:
+            recorded["reconfigured"] = {pin: cfg.direction for pin, cfg in config.items()}
+
+    def _request_lines(*, path: str, consumer: str, config: Mapping[int, _LineSettings]) -> _Request:
+        recorded["path"] = path
+        recorded["consumer"] = consumer
+        recorded["initial"] = {pin: (cfg.direction, cfg.output_value) for pin, cfg in config.items()}
+        return _Request()
+
+    class _FakeGpiodModule(types.ModuleType):
+        line = line_ns
+        LineSettings = _LineSettings
+        Chip = _Chip
+        request_lines = staticmethod(_request_lines)
+
+    return _FakeGpiodModule("gpiod")
+
+
+@pytest.mark.parametrize(
+    ("profile_key", "expected_port", "expected_backend", "expected_chip", "rst", "flsh", "rst_name", "flsh_name"),
+    [
+        ("smhub-cc", "/dev/ttyS1", "sbl", "gpiochip2", 11, 12, "cc_rst", "cc_flsh"),
+        ("smhub-efr", "/dev/ttyS2", "gecko", "gpiochip3", 7, 6, "efr32_rst", "efr32_flsh"),
+        ("smhub-user", "/dev/ttyS3", None, "gpiochip3", 1, 0, "addon_rst", "addon_flsh"),
+        ("smhub-addon", "/dev/ttyS3", None, "gpiochip3", 1, 0, "addon_rst", "addon_flsh"),
+    ],
+)
+async def test_smhub_board_profiles_and_named_gpiod_reset(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    profile_key: str,
+    expected_port: str,
+    expected_backend: str | None,
+    expected_chip: str,
+    rst: int,
+    flsh: int,
+    rst_name: str,
+    flsh_name: str,
+) -> None:
+    profile = SMHUB_PROFILES[profile_key]
+    assert profile.port == expected_port
+    assert profile.backend == expected_backend
+    assert profile.gpio_chip == f"/dev/{expected_chip}"
+    assert (profile.reset_line, profile.boot_line) == (rst, flsh)
+    assert (profile.reset_line_name, profile.boot_line_name) == (rst_name, flsh_name)
+
+    dev = tmp_path / "dev"
+    dev.mkdir()
+    for n in range(5):
+        (dev / f"gpiochip{n}").touch()
+
+    # Exact SMHUB Linux 6.18 gpioinfo layout.
+    chip_lines = {
+        str(dev / "gpiochip2"): {"cc_rst": 11, "cc_flsh": 12},
+        str(dev / "gpiochip3"): {"addon_flsh": 0, "addon_rst": 1, "efr32_flsh": 6, "efr32_rst": 7},
+    }
+    recorded: dict[str, Any] = {}
+    monkeypatch.setitem(sys.modules, "gpiod", _make_fake_gpiod_with_named_lines(recorded, chip_lines))
+
+    # 1. Default by_name=True resolves dynamically across kernel chip numbering.
+    strategy = profile.reset_strategy(by_name=True, step_delay_s=0.0, settle_delay_s=0.0, dev_root=dev)
+    assert isinstance(strategy, NamedGpiodResetStrategy)
+    assert isinstance(strategy, ResetStrategy)
+    async with MemoryTransport() as tx:
+        await strategy.invoke(tx)
+
+    assert recorded["path"] == str(dev / expected_chip)
+    assert recorded["initial"] == {rst: ("OUTPUT", "ACTIVE"), flsh: ("OUTPUT", "ACTIVE")}
+    assert recorded["updates"] == [
+        {rst: "INACTIVE", flsh: "INACTIVE"},
+        {rst: "ACTIVE", flsh: "INACTIVE"},
+        {rst: "ACTIVE", flsh: "ACTIVE"},
+    ]
+    assert recorded["reconfigured"] == {rst: "INPUT", flsh: "INPUT"}
+    assert recorded["closed"] is True
+
+    # 2. Direct by_name=False binds directly to gpio_chip + line offsets.
+    recorded_direct: dict[str, Any] = {}
+    monkeypatch.setitem(sys.modules, "gpiod", _make_fake_gpiod_with_named_lines(recorded_direct, {}))
+    direct = profile.reset_strategy(by_name=False, step_delay_s=0.0, settle_delay_s=0.0)
+    assert isinstance(direct, GpiodResetStrategy)
+    async with MemoryTransport() as tx:
+        await direct.invoke(tx)
+    assert recorded_direct["path"] == f"/dev/{expected_chip}"
+    assert recorded_direct["initial"] == {rst: ("OUTPUT", "ACTIVE"), flsh: ("OUTPUT", "ACTIVE")}
+
+
+async def test_named_gpiod_reset_handles_kernel_chip_shift_and_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dev = tmp_path / "dev"
+    dev.mkdir()
+    for n in range(3):
+        (dev / f"gpiochip{n}").touch()
+
+    # Older SMHUB Linux 5.10 chip numbering (cc on gpiochip1, efr/addon on gpiochip2).
+    legacy_lines = {
+        str(dev / "gpiochip1"): {"cc_rst": 11, "cc_flsh": 12},
+        str(dev / "gpiochip2"): {"efr32_flsh": 6, "efr32_rst": 7},
+    }
+    recorded: dict[str, Any] = {}
+    monkeypatch.setitem(sys.modules, "gpiod", _make_fake_gpiod_with_named_lines(recorded, legacy_lines))
+
+    async with MemoryTransport() as tx:
+        await SMHUB_CC_PROFILE.reset_strategy(by_name=True, step_delay_s=0.0, settle_delay_s=0.0, dev_root=dev).invoke(
+            tx
+        )
+    assert recorded["path"] == str(dev / "gpiochip1")
+
+    # Missing line names -> BootloaderEntryError.
+    with pytest.raises(BootloaderEntryError, match="No gpiochip"):
+        find_gpio_lines_by_name(("addon_rst", "addon_flsh"), dev_root=dev)
+
+    # Ambiguous duplicate line names across chips -> BootloaderEntryError.
+    dup_lines = {
+        str(dev / "gpiochip1"): {"cc_rst": 11, "cc_flsh": 12},
+        str(dev / "gpiochip2"): {"cc_rst": 11, "cc_flsh": 12},
+    }
+    monkeypatch.setitem(sys.modules, "gpiod", _make_fake_gpiod_with_named_lines({}, dup_lines))
+    with pytest.raises(BootloaderEntryError, match="Multiple gpiochips"):
+        find_gpio_lines_by_name(("cc_rst", "cc_flsh"), dev_root=dev)
+
+    # Validation checks.
+    assert SMHUB_EFR_PROFILE.port == "/dev/ttyS2"
+    assert SMHUB_USER_PROFILE.port == "/dev/ttyS3"
+    with pytest.raises(ValueError, match="distinct"):
+        make_active_low_boot_pattern(7, 7)
+    with pytest.raises(ValueError, match="At least one"):
+        find_gpio_lines_by_name(())
+    with pytest.raises(ValueError, match="non-empty"):
+        find_gpio_lines_by_name(("",))
+    with pytest.raises(ValueError, match="distinct"):
+        NamedGpiodResetStrategy("cc_rst", "cc_rst")
+    with pytest.raises(ValueError, match="distinct"):
+        BoardProfile("bad", "/dev/ttyS1", None, "/dev/gpiochip2", 11, 11, "a", "b")
+
+
+def _make_fake_gpiod_multi_chip(
+    recorded: dict[str, Any],
+    chip_lines: Mapping[str, Mapping[str, int]],
+    *,
+    fail_open_paths: set[str] | None = None,
+    fail_set_values_on: tuple[str, int] | None = None,
+    fail_set_values_exc: Exception | None = None,
+) -> types.ModuleType:
+    line_ns = types.SimpleNamespace(
+        Direction=types.SimpleNamespace(OUTPUT="OUTPUT", INPUT="INPUT"),
+        Value=lambda v: "ACTIVE" if v else "INACTIVE",
+    )
+    chips_rec: dict[str, dict[str, Any]] = recorded.setdefault("chips", {})
+    events: list[tuple[Any, ...]] = recorded.setdefault("events", [])
+
+    class _LineSettings:
+        def __init__(self, *, direction: str, output_value: str | None = None) -> None:
+            self.direction = direction
+            self.output_value = output_value
+
+    class _Chip:
+        def __init__(self, path: str) -> None:
+            self._path = path
+
+        def __enter__(self) -> _Chip:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+        def line_offset_from_id(self, name: str) -> int:
+            lines = chip_lines.get(self._path, {})
+            if name not in lines:
+                raise ValueError(f"Line {name!r} not found on {self._path}")
+            return lines[name]
+
+    class _Request:
+        def __init__(self, path: str) -> None:
+            self._path = path
+            self._set_calls = 0
+
+        def __enter__(self) -> _Request:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            chips_rec[self._path]["closed"] = True
+            events.append(("close", self._path))
+
+        def set_values(self, values: Mapping[int, str]) -> None:
+            self._set_calls += 1
+            if fail_set_values_on is not None and (self._path, self._set_calls) == fail_set_values_on:
+                raise (fail_set_values_exc if fail_set_values_exc is not None else OSError(errno.EIO, "i/o error"))
+            val_dict = dict(values)
+            chips_rec[self._path].setdefault("updates", []).append(val_dict)
+            events.append(("set_values", self._path, val_dict))
+
+        def reconfigure_lines(self, config: Mapping[int, _LineSettings]) -> None:
+            dirs = {pin: cfg.direction for pin, cfg in config.items()}
+            chips_rec[self._path]["reconfigured"] = dirs
+            events.append(("reconfigure", self._path, dirs))
+
+    def _request_lines(*, path: str, consumer: str, config: Mapping[int, _LineSettings]) -> _Request:
+        if fail_open_paths and path in fail_open_paths:
+            raise OSError(errno.EBUSY, f"Device or resource busy: {path}")
+        initial = {pin: (cfg.direction, cfg.output_value) for pin, cfg in config.items()}
+        chips_rec[path] = {"consumer": consumer, "initial": initial, "updates": [], "closed": False}
+        events.append(("open", path, initial))
+        return _Request(path)
+
+    class _FakeGpiodModule(types.ModuleType):
+        line = line_ns
+        LineSettings = _LineSettings
+        Chip = _Chip
+        request_lines = staticmethod(_request_lines)
+
+    return _FakeGpiodModule("gpiod")
+
+
+async def test_gpiod_multi_chip_reset_named_explicit_and_same_chip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dev = tmp_path / "dev"
+    dev.mkdir()
+    for n in range(4):
+        (dev / f"gpiochip{n}").touch()
+
+    chip1 = str(dev / "gpiochip1")
+    chip3 = str(dev / "gpiochip3")
+    chip_lines = {
+        chip1: {"efr32_rst": 7},
+        chip3: {"efr32_flsh": 2},
+    }
+
+    # 1. Named DTS lines across two separate gpiochips.
+    recorded: dict[str, Any] = {}
+    monkeypatch.setitem(sys.modules, "gpiod", _make_fake_gpiod_multi_chip(recorded, chip_lines))
+
+    assert find_gpio_line_by_name("efr32_rst", dev_root=dev) == (chip1, 7)
+    assert find_gpio_line_by_name("efr32_flsh", dev_root=dev) == (chip3, 2)
+
+    strategy = GpiodMultiChipReset(
+        "efr32_rst",
+        "efr32_flsh",
+        step_delay_s=0.0,
+        consumer="test-multi",
+        settle_delay_s=0.0,
+        dev_root=dev,
+    )
+    assert isinstance(strategy, ResetStrategy)
+    assert strategy.name == "gpiod_multi"
+
+    async with MemoryTransport() as tx:
+        tx.feed_rx(b"stale-uart")
+        await strategy.invoke(tx)
+        with pytest.raises(TimeoutError):
+            await tx.read(1, timeout=0.01)
+
+    assert recorded["chips"][chip1]["consumer"] == "test-multi"
+    assert recorded["chips"][chip3]["consumer"] == "test-multi"
+    assert recorded["chips"][chip1]["initial"] == {7: ("OUTPUT", "ACTIVE")}
+    assert recorded["chips"][chip3]["initial"] == {2: ("OUTPUT", "ACTIVE")}
+    assert recorded["events"] == [
+        ("open", chip1, {7: ("OUTPUT", "ACTIVE")}),
+        ("open", chip3, {2: ("OUTPUT", "ACTIVE")}),
+        ("set_values", chip1, {7: "INACTIVE"}),
+        ("set_values", chip3, {2: "INACTIVE"}),
+        ("set_values", chip1, {7: "ACTIVE"}),
+        ("set_values", chip3, {2: "INACTIVE"}),
+        ("set_values", chip1, {7: "ACTIVE"}),
+        ("set_values", chip3, {2: "ACTIVE"}),
+        ("reconfigure", chip3, {2: "INPUT"}),
+        ("close", chip3),
+        ("reconfigure", chip1, {7: "INPUT"}),
+        ("close", chip1),
+    ]
+    assert recorded["chips"][chip1]["reconfigured"] == {7: "INPUT"}
+    assert recorded["chips"][chip1]["closed"] is True
+    assert recorded["chips"][chip3]["reconfigured"] == {2: "INPUT"}
+    assert recorded["chips"][chip3]["closed"] is True
+
+    # 2. Explicit (chip, line) pairs across two chips.
+    explicit_rec: dict[str, Any] = {}
+    monkeypatch.setitem(sys.modules, "gpiod", _make_fake_gpiod_multi_chip(explicit_rec, {}))
+    explicit = GpiodMultiChipReset(
+        ("gpiochip1", 7),
+        ("/dev/gpiochip3", 2),
+        step_delay_s=0.0,
+        settle_delay_s=0.0,
+    )
+    async with MemoryTransport() as tx:
+        await explicit.invoke(tx)
+
+    assert list(explicit_rec["chips"].keys()) == ["/dev/gpiochip1", "/dev/gpiochip3"]
+    assert explicit_rec["chips"]["/dev/gpiochip1"]["initial"] == {7: ("OUTPUT", "ACTIVE")}
+    assert explicit_rec["chips"]["/dev/gpiochip3"]["initial"] == {2: ("OUTPUT", "ACTIVE")}
+    assert explicit_rec["chips"]["/dev/gpiochip1"]["updates"] == [
+        {7: "INACTIVE"},
+        {7: "ACTIVE"},
+        {7: "ACTIVE"},
+    ]
+    assert explicit_rec["chips"]["/dev/gpiochip3"]["updates"] == [
+        {2: "INACTIVE"},
+        {2: "INACTIVE"},
+        {2: "ACTIVE"},
+    ]
+    assert explicit_rec["chips"]["/dev/gpiochip1"]["reconfigured"] == {7: "INPUT"}
+    assert explicit_rec["chips"]["/dev/gpiochip1"]["closed"] is True
+    assert explicit_rec["chips"]["/dev/gpiochip3"]["reconfigured"] == {2: "INPUT"}
+    assert explicit_rec["chips"]["/dev/gpiochip3"]["closed"] is True
+
+    # 3. Same-chip resolution opens a single request for both lines.
+    same_chip_lines = {chip1: {"efr32_rst": 7, "efr32_flsh": 2}}
+    same_rec: dict[str, Any] = {}
+    monkeypatch.setitem(sys.modules, "gpiod", _make_fake_gpiod_multi_chip(same_rec, same_chip_lines))
+    same_strategy = GpiodMultiChipReset(
+        "efr32_rst",
+        "efr32_flsh",
+        step_delay_s=0.0,
+        settle_delay_s=0.0,
+        dev_root=dev,
+    )
+    async with MemoryTransport() as tx:
+        await same_strategy.invoke(tx)
+
+    assert list(same_rec["chips"].keys()) == [chip1]
+    assert same_rec["chips"][chip1]["initial"] == {7: ("OUTPUT", "ACTIVE"), 2: ("OUTPUT", "ACTIVE")}
+    assert same_rec["chips"][chip1]["updates"] == [
+        {7: "INACTIVE", 2: "INACTIVE"},
+        {7: "ACTIVE", 2: "INACTIVE"},
+        {7: "ACTIVE", 2: "ACTIVE"},
+    ]
+    assert same_rec["chips"][chip1]["reconfigured"] == {7: "INPUT", 2: "INPUT"}
+    assert same_rec["chips"][chip1]["closed"] is True
+
+
+async def test_gpiod_multi_chip_reset_error_and_cancellation_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dev = tmp_path / "dev"
+    dev.mkdir()
+    for n in range(4):
+        (dev / f"gpiochip{n}").touch()
+
+    chip1 = str(dev / "gpiochip1")
+    chip3 = str(dev / "gpiochip3")
+    chip_lines = {
+        chip1: {"efr32_rst": 7},
+        chip3: {"efr32_flsh": 2},
+    }
+
+    # (a) OSError(EIO) mid-pattern on chip3 -> BootloaderEntryError, BOTH chips reconfigured to INPUT & closed.
+    err_rec: dict[str, Any] = {}
+    monkeypatch.setitem(
+        sys.modules,
+        "gpiod",
+        _make_fake_gpiod_multi_chip(
+            err_rec,
+            chip_lines,
+            fail_set_values_on=(chip3, 2),
+            fail_set_values_exc=OSError(errno.EIO, "i/o error"),
+        ),
+    )
+    strategy = GpiodMultiChipReset("efr32_rst", "efr32_flsh", step_delay_s=0.0, settle_delay_s=0.0, dev_root=dev)
+    async with MemoryTransport() as tx:
+        with pytest.raises(BootloaderEntryError, match="i/o error"):
+            await strategy.invoke(tx)
+    assert err_rec["chips"][chip1]["reconfigured"] == {7: "INPUT"}
+    assert err_rec["chips"][chip1]["closed"] is True
+    assert err_rec["chips"][chip3]["reconfigured"] == {2: "INPUT"}
+    assert err_rec["chips"][chip3]["closed"] is True
+
+    # (b) Opening chip3 fails -> BootloaderEntryError, chip1 is still reconfigured to INPUT & closed.
+    open_err_rec: dict[str, Any] = {}
+    monkeypatch.setitem(
+        sys.modules,
+        "gpiod",
+        _make_fake_gpiod_multi_chip(open_err_rec, chip_lines, fail_open_paths={chip3}),
+    )
+    async with MemoryTransport() as tx:
+        with pytest.raises(BootloaderEntryError, match="Device or resource busy"):
+            await strategy.invoke(tx)
+    assert list(open_err_rec["chips"].keys()) == [chip1]
+    assert open_err_rec["chips"][chip1]["reconfigured"] == {7: "INPUT"}
+    assert open_err_rec["chips"][chip1]["closed"] is True
+
+    # (c) CancelledError during a step delay -> propagates CancelledError, BOTH chips reconfigured to INPUT & closed.
+    cancel_rec: dict[str, Any] = {}
+    monkeypatch.setitem(sys.modules, "gpiod", _make_fake_gpiod_multi_chip(cancel_rec, chip_lines))
+    slow_strategy = GpiodMultiChipReset("efr32_rst", "efr32_flsh", step_delay_s=10.0, settle_delay_s=0.0, dev_root=dev)
+    async with MemoryTransport() as tx:
+        task = asyncio.create_task(slow_strategy.invoke(tx))
+        async with asyncio.timeout(1.0):
+            while len(cancel_rec.get("chips", {})) < 2:
+                await asyncio.sleep(0.005)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert cancel_rec["chips"][chip1]["reconfigured"] == {7: "INPUT"}
+    assert cancel_rec["chips"][chip1]["closed"] is True
+    assert cancel_rec["chips"][chip3]["reconfigured"] == {2: "INPUT"}
+    assert cancel_rec["chips"][chip3]["closed"] is True
+
+
+async def test_gpiod_multi_chip_reset_resolution_and_validation_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dev = tmp_path / "dev"
+    dev.mkdir()
+    for n in range(3):
+        (dev / f"gpiochip{n}").touch()
+
+    chip1 = str(dev / "gpiochip1")
+    chip2 = str(dev / "gpiochip2")
+
+    # Missing line name -> BootloaderEntryError.
+    monkeypatch.setitem(sys.modules, "gpiod", _make_fake_gpiod_multi_chip({}, {chip1: {"efr32_rst": 7}}))
+    with pytest.raises(BootloaderEntryError, match="No gpiochip"):
+        find_gpio_line_by_name("missing_line", dev_root=dev)
+    async with MemoryTransport() as tx:
+        with pytest.raises(BootloaderEntryError, match="No gpiochip"):
+            await GpiodMultiChipReset(
+                "efr32_rst", "missing_line", step_delay_s=0.0, settle_delay_s=0.0, dev_root=dev
+            ).invoke(tx)
+
+    # Ambiguous line name present on multiple chips -> BootloaderEntryError.
+    dup_lines = {chip1: {"dup_rst": 7}, chip2: {"dup_rst": 3}}
+    monkeypatch.setitem(sys.modules, "gpiod", _make_fake_gpiod_multi_chip({}, dup_lines))
+    with pytest.raises(BootloaderEntryError, match="Multiple gpiochips"):
+        find_gpio_line_by_name("dup_rst", dev_root=dev)
+
+    # Distinct specs resolving to the same (chip, offset) -> BootloaderEntryError.
+    same_offset_lines = {chip1: {"efr32_rst": 7}}
+    monkeypatch.setitem(sys.modules, "gpiod", _make_fake_gpiod_multi_chip({}, same_offset_lines))
+    async with MemoryTransport() as tx:
+        with pytest.raises(BootloaderEntryError, match="same GPIO line"):
+            await GpiodMultiChipReset(
+                "efr32_rst", (chip1, 7), step_delay_s=0.0, settle_delay_s=0.0, dev_root=dev
+            ).invoke(tx)
+
+    # Validation checks -> ValueError.
+    with pytest.raises(ValueError, match="non-empty"):
+        find_gpio_line_by_name("")
+    with pytest.raises(ValueError, match="non-empty"):
+        GpiodMultiChipReset("", "efr32_flsh")
+    with pytest.raises(ValueError, match="non-empty"):
+        GpiodMultiChipReset("efr32_rst", "")
+    with pytest.raises(ValueError, match="distinct"):
+        GpiodMultiChipReset("efr32_rst", "efr32_rst")
+    with pytest.raises(ValueError, match="distinct"):
+        GpiodMultiChipReset(("gpiochip1", 7), ("/dev/gpiochip1", 7))
+    with pytest.raises(ValueError, match="non-empty"):
+        GpiodMultiChipReset(("", 7), ("gpiochip3", 2))
+    with pytest.raises(ValueError, match="reset_line line"):
+        GpiodMultiChipReset(("gpiochip1", -1), ("gpiochip3", 2))
+    with pytest.raises(ValueError, match="boot_line line"):
+        GpiodMultiChipReset(("gpiochip1", 7), ("gpiochip3", True))
+    with pytest.raises(ValueError, match="step_delay_s"):
+        GpiodMultiChipReset("efr32_rst", "efr32_flsh", step_delay_s=-0.1)
+    with pytest.raises(ValueError, match="settle_delay_s"):
+        GpiodMultiChipReset("efr32_rst", "efr32_flsh", settle_delay_s=-0.1)

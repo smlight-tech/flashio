@@ -5,13 +5,35 @@
 
 from __future__ import annotations
 
-from flashio.errors import BootloaderEntryError
+import asyncio
+import contextlib
+
+from flashio._validation import require_non_negative_float
+from flashio.errors import BootloaderEntryError, TransportError
 from flashio.transport.base import ByteTransport, SerialControl
 
 __all__ = [
     "Bsl2ResetStrategy",
     "DtrRtsResetStrategy",
+    "EspClassicResetStrategy",
 ]
+
+
+def _validate_delay(value: float, name: str) -> float:
+    return require_non_negative_float(value, name)
+
+
+async def _set_pins(
+    transport: SerialControl,
+    *,
+    bsl: bool | None = None,
+    reset: bool | None = None,
+    inverted: bool = False,
+) -> None:
+    if inverted:
+        await transport.set_lines(dtr=reset, rts=bsl)
+    else:
+        await transport.set_lines(dtr=bsl, rts=reset)
 
 
 class DtrRtsResetStrategy:
@@ -19,14 +41,45 @@ class DtrRtsResetStrategy:
 
     name: str = "dtr_rts"
 
-    def __init__(self, *, dtr_active_high: bool = False, inverted: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        dtr_active_high: bool = False,
+        inverted: bool = False,
+        reset_delay_s: float = 0.05,
+        hold_delay_s: float = 0.2,
+        settle_delay_s: float = 0.1,
+    ) -> None:
         self.dtr_active_high = dtr_active_high
         self.inverted = inverted
+        self.reset_delay_s = _validate_delay(reset_delay_s, "reset_delay_s")
+        self.hold_delay_s = _validate_delay(hold_delay_s, "hold_delay_s")
+        self.settle_delay_s = _validate_delay(settle_delay_s, "settle_delay_s")
 
     async def invoke(self, transport: ByteTransport) -> None:
         if not isinstance(transport, SerialControl):
             raise BootloaderEntryError("DtrRtsResetStrategy requires a SerialControl-capable transport")
-        raise NotImplementedError("DtrRtsResetStrategy pulse sequence is not yet implemented")
+
+        bsl_assert = not self.dtr_active_high
+        lines_released = False
+        try:
+            await _set_pins(transport, bsl=bsl_assert, reset=True, inverted=self.inverted)
+            if self.reset_delay_s > 0:
+                await asyncio.sleep(self.reset_delay_s)
+            await _set_pins(transport, reset=False, inverted=self.inverted)
+            if self.hold_delay_s > 0:
+                await asyncio.sleep(self.hold_delay_s)
+            await _set_pins(transport, bsl=not bsl_assert, inverted=self.inverted)
+            lines_released = True
+            if self.settle_delay_s > 0:
+                await asyncio.sleep(self.settle_delay_s)
+            await transport.clear_rx()
+        except (TransportError, OSError) as err:
+            raise BootloaderEntryError(f"DTR/RTS bootloader reset failed: {err}") from err
+        finally:
+            if not lines_released:
+                with contextlib.suppress(TransportError, OSError):
+                    await _set_pins(transport, bsl=not bsl_assert, reset=False, inverted=self.inverted)
 
 
 class Bsl2ResetStrategy:
@@ -34,10 +87,83 @@ class Bsl2ResetStrategy:
 
     name: str = "bsl2"
 
-    def __init__(self, *, inverted: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        inverted: bool = False,
+        pre_delay_s: float = 0.1,
+        hold_delay_s: float = 0.2,
+        settle_delay_s: float = 0.1,
+    ) -> None:
         self.inverted = inverted
+        self.pre_delay_s = _validate_delay(pre_delay_s, "pre_delay_s")
+        self.hold_delay_s = _validate_delay(hold_delay_s, "hold_delay_s")
+        self.settle_delay_s = _validate_delay(settle_delay_s, "settle_delay_s")
 
     async def invoke(self, transport: ByteTransport) -> None:
         if not isinstance(transport, SerialControl):
             raise BootloaderEntryError("Bsl2ResetStrategy requires a SerialControl-capable transport")
-        raise NotImplementedError("Bsl2ResetStrategy flip-flop sequence is not yet implemented")
+
+        lines_released = False
+        try:
+            await _set_pins(transport, bsl=False, reset=True, inverted=self.inverted)
+            if self.pre_delay_s > 0:
+                await asyncio.sleep(self.pre_delay_s)
+            await _set_pins(transport, bsl=True, reset=False, inverted=self.inverted)
+            if self.hold_delay_s > 0:
+                await asyncio.sleep(self.hold_delay_s)
+            await _set_pins(transport, bsl=False, inverted=self.inverted)
+            lines_released = True
+            if self.settle_delay_s > 0:
+                await asyncio.sleep(self.settle_delay_s)
+            await transport.clear_rx()
+        except (TransportError, OSError) as err:
+            raise BootloaderEntryError(f"BSL2 flip-flop bootloader reset failed: {err}") from err
+        finally:
+            if not lines_released:
+                with contextlib.suppress(TransportError, OSError):
+                    await _set_pins(transport, bsl=False, reset=False, inverted=self.inverted)
+
+
+class EspClassicResetStrategy:
+    """Classic ESP32/ESP32-S3 DTR/RTS cross-coupled transistor bootloader entry sequence."""
+
+    name: str = "esp_classic"
+
+    def __init__(
+        self,
+        *,
+        reset_delay_s: float = 0.1,
+        hold_delay_s: float = 0.05,
+        settle_delay_s: float = 0.05,
+    ) -> None:
+        self.reset_delay_s = _validate_delay(reset_delay_s, "reset_delay_s")
+        self.hold_delay_s = _validate_delay(hold_delay_s, "hold_delay_s")
+        self.settle_delay_s = _validate_delay(settle_delay_s, "settle_delay_s")
+
+    async def invoke(self, transport: ByteTransport) -> None:
+        if not isinstance(transport, SerialControl):
+            raise BootloaderEntryError("EspClassicResetStrategy requires a SerialControl-capable transport")
+
+        lines_released = False
+        try:
+            # Assert EN low (RTS=True, DTR=False) while IO0 stays high.
+            await transport.set_lines(dtr=False, rts=True)
+            if self.reset_delay_s > 0:
+                await asyncio.sleep(self.reset_delay_s)
+            # Release EN high while pulling IO0 low (DTR=True, RTS=False) to latch ROM download mode.
+            await transport.set_lines(dtr=True, rts=False)
+            if self.hold_delay_s > 0:
+                await asyncio.sleep(self.hold_delay_s)
+            # Release IO0 (DTR=False) once ROM bootloader has latched strapping pins.
+            await transport.set_lines(dtr=False)
+            lines_released = True
+            if self.settle_delay_s > 0:
+                await asyncio.sleep(self.settle_delay_s)
+            await transport.clear_rx()
+        except (TransportError, OSError) as err:
+            raise BootloaderEntryError(f"ESP classic bootloader reset failed: {err}") from err
+        finally:
+            if not lines_released:
+                with contextlib.suppress(TransportError, OSError):
+                    await transport.set_lines(dtr=False, rts=False)
