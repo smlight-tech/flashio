@@ -15,7 +15,7 @@ jobs:
       CODE_FOLDER: flashio
       PYTHON_VERSION_DEFAULT: 3.14
       PRE_COMMIT_CACHE_PATH: ~/.cache/pre-commit
-      MINIMUM_COVERAGE_PERCENTAGE: 70
+      MINIMUM_COVERAGE_PERCENTAGE: 80
       PYTHON_MATRIX: '"3.14", "3.13", "3.12"'
     secrets:
       CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}

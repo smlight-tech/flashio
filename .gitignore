@@ -11,3 +11,4 @@ uv.lock
 .coverage
 .coverage.*
 coverage.xml
+.codex/

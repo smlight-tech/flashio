@@ -5,26 +5,37 @@
 
 from __future__ import annotations
 
+import contextlib
+import logging
 from collections.abc import Sequence
-from typing import Literal
+from dataclasses import replace
+from typing import Literal, Protocol, runtime_checkable
 
-from wirespec.runtime import RuntimeMode
+from wirespec import SiliconProfile
 
 from flashio.backends.base import BackendRegistry
-from flashio.errors import BootloaderEntryError, FlashWriteError, ProbeError
+from flashio.errors import BootloaderEntryError, FlasherError, FlashWriteError, ImageValidationError
 from flashio.events import AppInfo, FlashResult, ProbeResult, ProgressCallback, ProgressEvent, Stage
 from flashio.firmware import FirmwareImage
-from flashio.probes.base import ProbeRegistry
+from flashio.probes._sweep import probe_with_sweep
+from flashio.probes.base import AppProbe, ProbeRegistry
+from flashio.profiles import ProfileRegistry
 from flashio.reset.base import NoopResetStrategy, ResetStrategy
 from flashio.transport.base import ByteTransport, SerialControl
 
 __all__ = [
     "EntryMode",
     "FlashSession",
-    "RuntimeSession",
 ]
 
 EntryMode = Literal["auto", "bootloader_only", "hardware_only", "app_only"]
+_VALID_ENTRY_MODES: frozenset[str] = frozenset({"auto", "bootloader_only", "hardware_only", "app_only"})
+_LOGGER = logging.getLogger("flashio.session")
+
+
+@runtime_checkable
+class _PreEntryValidator(Protocol):
+    def validate_image(self, image: FirmwareImage) -> None: ...
 
 
 class FlashSession:
@@ -37,43 +48,52 @@ class FlashSession:
         reset: ResetStrategy | None = None,
         probes: ProbeRegistry | None = None,
         backends: BackendRegistry | None = None,
+        profiles: ProfileRegistry | None = None,
     ) -> None:
         self.transport = transport
         self.reset: ResetStrategy = NoopResetStrategy() if reset is None else reset
         self.probes = ProbeRegistry.with_defaults() if probes is None else probes
         self.backends = BackendRegistry.with_defaults() if backends is None else backends
+        self.profiles = ProfileRegistry.with_defaults() if profiles is None else profiles
+
+    async def _probe_with_driver(
+        self,
+        *,
+        probe_names: Sequence[str] | None = None,
+        timeout: float | None = None,
+    ) -> tuple[AppProbe, AppInfo] | None:
+        return await probe_with_sweep(
+            self.transport,
+            self.probes,
+            probe_names=probe_names,
+            timeout=timeout,
+        )
 
     async def probe_application(
         self,
         *,
         probe_names: Sequence[str] | None = None,
+        timeout: float | None = None,
     ) -> AppInfo | None:
         """Probe the target with registered :class:`~flashio.probes.base.AppProbe` drivers."""
-        candidates = [self.probes.get(name) for name in probe_names] if probe_names is not None else list(self.probes)
-        for probe in candidates:
-            if isinstance(self.transport, SerialControl) and probe.default_baudrates:
-                for baud in probe.default_baudrates:
-                    await self.transport.set_baudrate(baud)
-                    await self.transport.clear_rx()
-                    app = await probe.probe(self.transport)
-                    if app is not None:
-                        return app
-            else:
-                await self.transport.clear_rx()
-                app = await probe.probe(self.transport)
-                if app is not None:
-                    return app
-        return None
+        matched = await self._probe_with_driver(probe_names=probe_names, timeout=timeout)
+        return None if matched is None else matched[1]
 
     async def _enter_via_app_probe(
         self,
         *,
+        driver_name: str,
         probe_names: Sequence[str] | None = None,
     ) -> ProbeResult:
-        app = await self.probe_application(probe_names=probe_names)
-        if app is None:
+        matched = await self._probe_with_driver(probe_names=probe_names)
+        if matched is None:
             raise BootloaderEntryError("No registered application probe matched the target")
-        probe = self.probes.get(app.protocol)
+        probe, app = matched
+        if app.bootloader_backend is not None and app.bootloader_backend != driver_name:
+            raise BootloaderEntryError(
+                f"Probed application {app.protocol!r} expects bootloader backend "
+                f"{app.bootloader_backend!r}, not {driver_name!r}"
+            )
         baud = await probe.enter_bootloader(self.transport)
         if baud is not None and isinstance(self.transport, SerialControl):
             await self.transport.set_baudrate(baud)
@@ -86,18 +106,35 @@ class FlashSession:
         backend: str,
         entry_mode: EntryMode = "auto",
         probe_names: Sequence[str] | None = None,
+        profile: SiliconProfile | str | None = None,
         force: bool = False,
         verify: bool = True,
         reset_after: bool = True,
         on_progress: ProgressCallback | None = None,
     ) -> FlashResult:
         """Run entry -> connect -> identify -> validate -> erase -> write -> verify -> reset."""
+        if entry_mode not in _VALID_ENTRY_MODES:
+            raise ValueError(f"Unsupported entry_mode: {entry_mode!r}")
+
         try:
             driver = self.backends.get(backend)
         except KeyError as err:
             raise FlashWriteError(str(err)) from err
 
+        resolved_profile: SiliconProfile | None
+        if isinstance(profile, str):
+            try:
+                resolved_profile = self.profiles.get(profile)
+            except KeyError as err:
+                raise ImageValidationError(str(err)) from err
+        else:
+            resolved_profile = profile
+
+        if isinstance(driver, _PreEntryValidator):
+            driver.validate_image(image)
+
         def _emit(stage: Stage, current: int, total: int) -> None:
+            _LOGGER.debug("Stage %s: %d/%d", stage.value, current, total)
             if on_progress is not None:
                 on_progress(ProgressEvent(stage=stage, current=current, total=total))
 
@@ -108,20 +145,31 @@ class FlashSession:
         elif entry_mode == "hardware_only":
             await self.reset.invoke(self.transport)
         elif entry_mode == "app_only":
-            probe_result = await self._enter_via_app_probe(probe_names=probe_names)
-        elif entry_mode == "auto":
-            await self.reset.invoke(self.transport)
+            probe_result = await self._enter_via_app_probe(
+                driver_name=driver.name,
+                probe_names=probe_names,
+            )
         else:
-            raise ValueError(f"Unsupported entry_mode: {entry_mode!r}")
+            try:
+                await self.reset.invoke(self.transport)
+            except BootloaderEntryError:
+                _LOGGER.debug("Hardware reset failed in auto mode; falling back to app probe")
+                probe_result = await self._enter_via_app_probe(
+                    driver_name=driver.name,
+                    probe_names=probe_names,
+                )
         _emit(Stage.ENTRY, 1, 1)
 
         _emit(Stage.CONNECT, 0, 1)
         try:
             await driver.connect(self.transport)
         except BootloaderEntryError:
-            if entry_mode != "auto":
+            if entry_mode != "auto" or probe_result is not None:
                 raise
-            probe_result = await self._enter_via_app_probe(probe_names=probe_names)
+            probe_result = await self._enter_via_app_probe(
+                driver_name=driver.name,
+                probe_names=probe_names,
+            )
             await driver.connect(self.transport)
         _emit(Stage.CONNECT, 1, 1)
 
@@ -130,7 +178,21 @@ class FlashSession:
         _emit(Stage.IDENTIFY, 1, 1)
 
         _emit(Stage.VALIDATE, 0, 1)
-        driver.validate(target, image, force=force)
+        try:
+            if resolved_profile is not None:
+                if target.profile is None:
+                    target = replace(target, profile=resolved_profile)
+                elif target.profile != resolved_profile:
+                    raise ImageValidationError(
+                        f"Identified target profile {target.profile.name!r} does not match "
+                        f"requested profile {resolved_profile.name!r}"
+                    )
+            driver.validate(target, image, force=force)
+        except ImageValidationError:
+            if reset_after:
+                with contextlib.suppress(FlasherError, OSError):
+                    await driver.reset(self.transport, target)
+            raise
         _emit(Stage.VALIDATE, 1, 1)
 
         _emit(Stage.ERASE, 0, 1)
@@ -163,33 +225,3 @@ class FlashSession:
             verified=verify,
             probe=probe_result,
         )
-
-
-class RuntimeSession:
-    """Async orchestrator for ZeroStack runtime probing and mode switching (``wirespec.runtime``)."""
-
-    def __init__(
-        self,
-        transport: ByteTransport,
-        *,
-        probes: ProbeRegistry | None = None,
-        backends: BackendRegistry | None = None,
-    ) -> None:
-        self.transport = transport
-        self.probes = ProbeRegistry.with_defaults() if probes is None else probes
-        self.backends = BackendRegistry.with_defaults() if backends is None else backends
-
-    async def probe(self, *, probe_names: Sequence[str] | None = None) -> AppInfo | None:
-        """Probe the running runtime application on ``transport``."""
-        flash_session = FlashSession(
-            self.transport,
-            probes=self.probes,
-            backends=self.backends,
-        )
-        return await flash_session.probe_application(probe_names=probe_names)
-
-    async def select_mode(self, mode: RuntimeMode) -> AppInfo:
-        """Switch a ZeroStack device to ``mode`` via the ``wirespec.runtime`` protocol."""
-        if not isinstance(mode, RuntimeMode):
-            raise ProbeError(f"Expected wirespec.runtime.RuntimeMode, got {mode!r}")
-        raise NotImplementedError("RuntimeSession.select_mode() is not yet implemented")
