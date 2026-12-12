@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import sys
 from collections.abc import AsyncIterator, Awaitable, Buffer, Callable, Iterator
 
 from flashio.transport.memory import MemoryTransport
@@ -28,22 +29,30 @@ async def tcp_server(
         await server.wait_closed()
 
 
-@contextlib.contextmanager
-def pty_pair() -> Iterator[tuple[int, str]]:
-    """Open a raw POSIX PTY pair and yield ``(master_fd, slave_path)`` with guaranteed cleanup."""
-    import tty
+if sys.platform == "win32":
 
-    master_fd, slave_fd = os.openpty()
-    slave_path = os.ttyname(slave_fd)
-    tty.setraw(master_fd)
-    tty.setraw(slave_fd)
-    try:
-        yield master_fd, slave_path
-    finally:
-        with contextlib.suppress(OSError):
-            os.close(master_fd)
-        with contextlib.suppress(OSError):
-            os.close(slave_fd)
+    def pty_pair() -> contextlib.AbstractContextManager[tuple[int, str]]:
+        """Open a raw POSIX PTY pair (unsupported on Windows)."""
+        raise RuntimeError("pty_pair() is only supported on POSIX platforms")
+
+else:
+
+    @contextlib.contextmanager
+    def pty_pair() -> Iterator[tuple[int, str]]:
+        """Open a raw POSIX PTY pair and yield ``(master_fd, slave_path)`` with guaranteed cleanup."""
+        import tty
+
+        master_fd, slave_fd = os.openpty()
+        slave_path = os.ttyname(slave_fd)
+        tty.setraw(master_fd)
+        tty.setraw(slave_fd)
+        try:
+            yield master_fd, slave_path
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(master_fd)
+            with contextlib.suppress(OSError):
+                os.close(slave_fd)
 
 
 class FailingMemoryTransport(MemoryTransport):

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import struct
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -294,7 +295,7 @@ def test_transport_from_url_dispatch() -> None:
 
     ser_path = transport_from_url(Path("/dev/ttyUSB0"))
     assert isinstance(ser_path, SerialTransport)
-    assert ser_path.url == "/dev/ttyUSB0"
+    assert ser_path.url == os.fspath(Path("/dev/ttyUSB0"))
 
     ser_com = transport_from_url("COM7", baudrate=115200)
     assert isinstance(ser_com, SerialTransport)

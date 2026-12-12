@@ -92,9 +92,13 @@ def _normalize_steps(steps: Sequence[GpioStep | GpioPattern]) -> tuple[GpioPatte
 def _resolve_chip_path(chip: str) -> str:
     if not chip:
         raise ValueError("GPIO chip name or path must be non-empty")
-    if chip.startswith("/"):
+    if os.path.isabs(chip) or chip.startswith("/"):
         return chip
     return f"/dev/{chip}"
+
+
+def _is_windows() -> bool:
+    return sys.platform == "win32"
 
 
 def make_active_low_boot_pattern(
@@ -509,7 +513,7 @@ class Cp210xReset:
         return find_gpiochip_by_label(self.chip_label, dev_root=self._dev_root)
 
     async def invoke(self, transport: ByteTransport) -> None:
-        if sys.platform == "win32":
+        if _is_windows():
             port = self.port if self.port is not None else _extract_transport_port(transport, windows=True)
             await execute_cp210x_win_patterns(
                 self._patterns,

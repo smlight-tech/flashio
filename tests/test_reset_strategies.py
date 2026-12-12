@@ -457,6 +457,7 @@ def _build_fake_cp210x_sysfs(
     return sysfs, dev, by_id_paths
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Linux sysfs tty/gpiochip symlink tests require POSIX")
 async def test_cp210x_gpio_reset_isolates_target_stick_among_multiple(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -544,6 +545,7 @@ async def test_cp210x_gpio_reset_isolates_target_stick_among_multiple(
             await auto_strategy.invoke(tx)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Linux sysfs tty/gpiochip symlink tests require POSIX")
 async def test_cp210x_gpio_reset_label_fallback_and_errors(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -815,6 +817,208 @@ async def test_named_gpiod_reset_handles_kernel_chip_shift_and_errors(
         GpiodReset("cc_rst", "cc_rst")
     with pytest.raises(ValueError, match="distinct"):
         BoardProfile("bad", "/dev/ttyS1", None, "/dev/gpiochip2", 11, 11, "a", "b")
+
+
+async def test_esp_usb_jtag_reset_strategy_sequence_and_app_reset(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[tuple[Any, ...]] = []
+
+    async def _fake_sleep(delay: float) -> None:
+        events.append(("sleep", delay))
+
+    monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
+
+    strategy = EspUsbJtagReset(
+        idle_delay_s=0.1,
+        strap_delay_s=0.08,
+        reset_delay_s=0.05,
+        settle_delay_s=0.02,
+    )
+    assert isinstance(strategy, ResetStrategy)
+    assert strategy.name == "esp_usb_jtag"
+
+    async with _RecordingSerialTransport(events) as tx:
+        await strategy.invoke(tx)
+        assert events == [
+            ("set_lines", None, False),
+            ("set_lines", False, None),
+            ("sleep", 0.1),
+            ("set_lines", True, None),
+            ("set_lines", None, False),
+            ("sleep", 0.08),
+            ("set_lines", None, True),
+            ("set_lines", False, None),
+            ("set_lines", None, True),
+            ("sleep", 0.05),
+            ("set_lines", False, None),
+            ("set_lines", None, False),
+            ("sleep", 0.02),
+            ("clear_rx",),
+        ]
+
+    # reset_to_app tolerates BrokenPipeError on RTS release (USB peripheral reset).
+    events.clear()
+
+    class _EpipeOnReleaseTransport(_RecordingSerialTransport):
+        async def set_lines(self, *, dtr: bool | None = None, rts: bool | None = None) -> None:
+            await super().set_lines(dtr=dtr, rts=rts)
+            if rts is False:
+                raise BrokenPipeError("USB peripheral reset")
+
+    tx_app = _EpipeOnReleaseTransport(events)
+    await tx_app.open()
+    try:
+        await strategy.reset_to_app(tx_app)
+    finally:
+        await tx_app.close(clear_lines=False)
+
+    assert events == [
+        ("set_lines", False, True),
+        ("sleep", 0.05),
+        ("set_lines", False, False),
+        ("sleep", 0.02),
+    ]
+
+    # Rejects non-SerialControl transports cleanly.
+    tcp = TcpTransport("127.0.0.1", 6638)
+    with pytest.raises(BootloaderEntryError, match="SerialControl"):
+        await strategy.invoke(tcp)
+    with pytest.raises(BootloaderEntryError, match="SerialControl"):
+        await strategy.reset_to_app(tcp)
+
+
+async def test_esp_usb_jtag_enter_bootloader_failure_and_cancel_cleanup_order() -> None:
+    # Failing on call 1 must deassert RTS before DTR in finally cleanup.
+    events: list[tuple[Any, ...]] = []
+    async with _RecordingSerialTransport(
+        events,
+        fail_on_call=1,
+        fail_exc=TransportError("initial line write failed"),
+    ) as tx:
+        strategy = EspUsbJtagReset(idle_delay_s=0.0, strap_delay_s=0.0, reset_delay_s=0.0, settle_delay_s=0.0)
+        with pytest.raises(BootloaderEntryError, match="ESP USB-Serial/JTAG bootloader reset failed"):
+            await strategy.enter_bootloader(tx)
+        assert events == [
+            ("set_lines", None, False),
+            ("set_lines", None, False),
+            ("set_lines", False, None),
+        ]
+
+    # CancelledError during strap_delay_s must also deassert RTS before DTR.
+    cancel_events: list[tuple[Any, ...]] = []
+    async with _RecordingSerialTransport(cancel_events) as tx:
+        strategy = EspUsbJtagReset(idle_delay_s=0.0, strap_delay_s=10.0, reset_delay_s=0.0, settle_delay_s=0.0)
+        task = asyncio.create_task(strategy.enter_bootloader(tx))
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert cancel_events[-2:] == [
+            ("set_lines", None, False),
+            ("set_lines", False, None),
+        ]
+
+
+async def test_esp_usb_jtag_reset_to_app_errno_scoping(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def _no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
+    strategy = EspUsbJtagReset(reset_delay_s=0.05, settle_delay_s=0.02)
+
+    # 1. Tolerates TransportError wrapping OSError(EPIPE) and OSError(ENODEV) on RTS release.
+    for err_no, msg in ((errno.EPIPE, "Broken pipe"), (errno.ENODEV, "No such device")):
+        events: list[tuple[Any, ...]] = []
+        wrapped = TransportError(f"USB disconnect ({msg})")
+        wrapped.__cause__ = OSError(err_no, msg)
+        tx = _RecordingSerialTransport(events, fail_on_call=2, fail_exc=wrapped)
+        await tx.open()
+        try:
+            await strategy.reset_to_app(tx)
+        finally:
+            await tx.close(clear_lines=False)
+        assert events == [
+            ("set_lines", False, True),
+            ("set_lines", False, False),
+        ]
+
+    # 2. Propagates TransportError wrapping OSError(EACCES) on RTS release as BootloaderEntryError.
+    events = []
+    eacces_wrapped = TransportError("Permission denied")
+    eacces_wrapped.__cause__ = OSError(errno.EACCES, "Permission denied")
+    tx_eacces = _RecordingSerialTransport(events, fail_on_call=2, fail_exc=eacces_wrapped)
+    await tx_eacces.open()
+    try:
+        with pytest.raises(BootloaderEntryError, match="ESP USB-Serial/JTAG app reset failed"):
+            await strategy.reset_to_app(tx_eacces)
+    finally:
+        await tx_eacces.close(clear_lines=False)
+
+    # 3. Propagates non-disconnect OSError (EBADF) and bare TransportError on RTS release.
+    for exc in (OSError(errno.EBADF, "Bad file descriptor"), TransportError("unexpected transport failure")):
+        tx_err = _RecordingSerialTransport([], fail_on_call=2, fail_exc=exc)
+        await tx_err.open()
+        try:
+            with pytest.raises(BootloaderEntryError, match="ESP USB-Serial/JTAG app reset failed"):
+                await strategy.reset_to_app(tx_err)
+        finally:
+            await tx_err.close(clear_lines=False)
+
+    # 4. Initial set_lines(dtr=False, rts=True) TransportError raises BootloaderEntryError.
+    tx_init = _RecordingSerialTransport([], fail_on_call=1, fail_exc=TransportError("initial assert failed"))
+    await tx_init.open()
+    try:
+        with pytest.raises(BootloaderEntryError, match="ESP USB-Serial/JTAG app reset failed"):
+            await strategy.reset_to_app(tx_init)
+    finally:
+        await tx_init.close(clear_lines=False)
+
+
+async def test_gpiod_release_to_input_on_error_and_cancellation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    fast_pattern = tuple(GpioPattern(pins=step.pins, delay_s=0.0) for step in SLZB07_GPIO_PATTERN)
+
+    # (a) set_values raises OSError(EIO) on 2nd call -> BootloaderEntryError, lines reconfigured to INPUT & closed.
+    err_recorded: dict[str, Any] = {}
+    monkeypatch.setitem(
+        sys.modules,
+        "gpiod",
+        _make_fake_gpiod_with_chips(
+            err_recorded,
+            {"/dev/gpiochip4": "cp210x"},
+            fail_set_values_on_call=2,
+            fail_set_values_exc=OSError(errno.EIO, "i/o error"),
+        ),
+    )
+    strategy = Cp210xReset(chip="/dev/gpiochip4", steps=fast_pattern, settle_delay_s=0.0)
+    async with MemoryTransport() as tx:
+        with pytest.raises(BootloaderEntryError, match="i/o error"):
+            await strategy.invoke(tx)
+    assert err_recorded["reconfigured"] == {4: "INPUT", 5: "INPUT"}
+    assert err_recorded["closed"] is True
+
+    # (b) CancelledError during a step delay -> CancelledError, lines reconfigured to INPUT & closed.
+    cancel_recorded: dict[str, Any] = {}
+    monkeypatch.setitem(
+        sys.modules,
+        "gpiod",
+        _make_fake_gpiod_with_chips(cancel_recorded, {"/dev/gpiochip4": "cp210x"}),
+    )
+    slow_steps = (
+        GpioPattern(pins={4: True, 5: True}, delay_s=0.0),
+        GpioPattern(pins={4: False, 5: False}, delay_s=10.0),
+        GpioPattern(pins={4: True, 5: False}, delay_s=0.0),
+    )
+    cancel_strategy = Cp210xReset(chip="/dev/gpiochip4", steps=slow_steps, settle_delay_s=0.0)
+    async with MemoryTransport() as tx:
+        task = asyncio.create_task(cancel_strategy.invoke(tx))
+        async with asyncio.timeout(1.0):
+            while "updates" not in cancel_recorded:
+                await asyncio.sleep(0.005)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert cancel_recorded["reconfigured"] == {4: "INPUT", 5: "INPUT"}
+    assert cancel_recorded["closed"] is True
 
 
 def _make_fake_gpiod_multi_chip(
@@ -1140,204 +1344,3 @@ async def test_gpiod_multi_chip_reset_resolution_and_validation_errors(
         GpiodMultiChipReset("efr32_rst", "efr32_flsh", step_delay_s=-0.1)
     with pytest.raises(ValueError, match="settle_delay_s"):
         GpiodMultiChipReset("efr32_rst", "efr32_flsh", settle_delay_s=-0.1)
-
-
-async def test_esp_usb_jtag_reset_strategy_sequence_and_app_reset(monkeypatch: pytest.MonkeyPatch) -> None:
-    events: list[tuple[Any, ...]] = []
-
-    async def _fake_sleep(delay: float) -> None:
-        events.append(("sleep", delay))
-
-    monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
-
-    strategy = EspUsbJtagReset(
-        idle_delay_s=0.1,
-        strap_delay_s=0.08,
-        reset_delay_s=0.05,
-        settle_delay_s=0.02,
-    )
-    assert isinstance(strategy, ResetStrategy)
-    assert strategy.name == "esp_usb_jtag"
-
-    async with _RecordingSerialTransport(events) as tx:
-        await strategy.invoke(tx)
-        assert events == [
-            ("set_lines", None, False),
-            ("set_lines", False, None),
-            ("sleep", 0.1),
-            ("set_lines", True, None),
-            ("set_lines", None, False),
-            ("sleep", 0.08),
-            ("set_lines", None, True),
-            ("set_lines", False, None),
-            ("set_lines", None, True),
-            ("sleep", 0.05),
-            ("set_lines", False, None),
-            ("set_lines", None, False),
-            ("sleep", 0.02),
-            ("clear_rx",),
-        ]
-
-    # reset_to_app tolerates BrokenPipeError on RTS release (USB peripheral reset).
-    events.clear()
-
-    class _EpipeOnReleaseTransport(_RecordingSerialTransport):
-        async def set_lines(self, *, dtr: bool | None = None, rts: bool | None = None) -> None:
-            await super().set_lines(dtr=dtr, rts=rts)
-            if rts is False:
-                raise BrokenPipeError("USB peripheral reset")
-
-    tx_app = _EpipeOnReleaseTransport(events)
-    await tx_app.open()
-    try:
-        await strategy.reset_to_app(tx_app)
-    finally:
-        await tx_app.close(clear_lines=False)
-
-    assert events == [
-        ("set_lines", False, True),
-        ("sleep", 0.05),
-        ("set_lines", False, False),
-        ("sleep", 0.02),
-    ]
-
-    # Rejects non-SerialControl transports cleanly.
-    tcp = TcpTransport("127.0.0.1", 6638)
-    with pytest.raises(BootloaderEntryError, match="SerialControl"):
-        await strategy.invoke(tcp)
-    with pytest.raises(BootloaderEntryError, match="SerialControl"):
-        await strategy.reset_to_app(tcp)
-
-
-async def test_esp_usb_jtag_enter_bootloader_failure_and_cancel_cleanup_order() -> None:
-    # Failing on call 1 must deassert RTS before DTR in finally cleanup.
-    events: list[tuple[Any, ...]] = []
-    async with _RecordingSerialTransport(
-        events,
-        fail_on_call=1,
-        fail_exc=TransportError("initial line write failed"),
-    ) as tx:
-        strategy = EspUsbJtagReset(idle_delay_s=0.0, strap_delay_s=0.0, reset_delay_s=0.0, settle_delay_s=0.0)
-        with pytest.raises(BootloaderEntryError, match="ESP USB-Serial/JTAG bootloader reset failed"):
-            await strategy.enter_bootloader(tx)
-        assert events == [
-            ("set_lines", None, False),
-            ("set_lines", None, False),
-            ("set_lines", False, None),
-        ]
-
-    # CancelledError during strap_delay_s must also deassert RTS before DTR.
-    cancel_events: list[tuple[Any, ...]] = []
-    async with _RecordingSerialTransport(cancel_events) as tx:
-        strategy = EspUsbJtagReset(idle_delay_s=0.0, strap_delay_s=10.0, reset_delay_s=0.0, settle_delay_s=0.0)
-        task = asyncio.create_task(strategy.enter_bootloader(tx))
-        await asyncio.sleep(0)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        assert cancel_events[-2:] == [
-            ("set_lines", None, False),
-            ("set_lines", False, None),
-        ]
-
-
-async def test_esp_usb_jtag_reset_to_app_errno_scoping(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def _no_sleep(_delay: float) -> None:
-        return None
-
-    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
-    strategy = EspUsbJtagReset(reset_delay_s=0.05, settle_delay_s=0.02)
-
-    # 1. Tolerates TransportError wrapping OSError(EPIPE) and OSError(ENODEV) on RTS release.
-    for err_no, msg in ((errno.EPIPE, "Broken pipe"), (errno.ENODEV, "No such device")):
-        events: list[tuple[Any, ...]] = []
-        wrapped = TransportError(f"USB disconnect ({msg})")
-        wrapped.__cause__ = OSError(err_no, msg)
-        tx = _RecordingSerialTransport(events, fail_on_call=2, fail_exc=wrapped)
-        await tx.open()
-        try:
-            await strategy.reset_to_app(tx)
-        finally:
-            await tx.close(clear_lines=False)
-        assert events == [
-            ("set_lines", False, True),
-            ("set_lines", False, False),
-        ]
-
-    # 2. Propagates TransportError wrapping OSError(EACCES) on RTS release as BootloaderEntryError.
-    events = []
-    eacces_wrapped = TransportError("Permission denied")
-    eacces_wrapped.__cause__ = OSError(errno.EACCES, "Permission denied")
-    tx_eacces = _RecordingSerialTransport(events, fail_on_call=2, fail_exc=eacces_wrapped)
-    await tx_eacces.open()
-    try:
-        with pytest.raises(BootloaderEntryError, match="ESP USB-Serial/JTAG app reset failed"):
-            await strategy.reset_to_app(tx_eacces)
-    finally:
-        await tx_eacces.close(clear_lines=False)
-
-    # 3. Propagates non-disconnect OSError (EBADF) and bare TransportError on RTS release.
-    for exc in (OSError(errno.EBADF, "Bad file descriptor"), TransportError("unexpected transport failure")):
-        tx_err = _RecordingSerialTransport([], fail_on_call=2, fail_exc=exc)
-        await tx_err.open()
-        try:
-            with pytest.raises(BootloaderEntryError, match="ESP USB-Serial/JTAG app reset failed"):
-                await strategy.reset_to_app(tx_err)
-        finally:
-            await tx_err.close(clear_lines=False)
-
-    # 4. Initial set_lines(dtr=False, rts=True) TransportError raises BootloaderEntryError.
-    tx_init = _RecordingSerialTransport([], fail_on_call=1, fail_exc=TransportError("initial assert failed"))
-    await tx_init.open()
-    try:
-        with pytest.raises(BootloaderEntryError, match="ESP USB-Serial/JTAG app reset failed"):
-            await strategy.reset_to_app(tx_init)
-    finally:
-        await tx_init.close(clear_lines=False)
-
-
-async def test_gpiod_release_to_input_on_error_and_cancellation(monkeypatch: pytest.MonkeyPatch) -> None:
-    fast_pattern = tuple(GpioPattern(pins=step.pins, delay_s=0.0) for step in SLZB07_GPIO_PATTERN)
-
-    # (a) set_values raises OSError(EIO) on 2nd call -> BootloaderEntryError, lines reconfigured to INPUT & closed.
-    err_recorded: dict[str, Any] = {}
-    monkeypatch.setitem(
-        sys.modules,
-        "gpiod",
-        _make_fake_gpiod_with_chips(
-            err_recorded,
-            {"/dev/gpiochip4": "cp210x"},
-            fail_set_values_on_call=2,
-            fail_set_values_exc=OSError(errno.EIO, "i/o error"),
-        ),
-    )
-    strategy = Cp210xReset(chip="/dev/gpiochip4", steps=fast_pattern, settle_delay_s=0.0)
-    async with MemoryTransport() as tx:
-        with pytest.raises(BootloaderEntryError, match="i/o error"):
-            await strategy.invoke(tx)
-    assert err_recorded["reconfigured"] == {4: "INPUT", 5: "INPUT"}
-    assert err_recorded["closed"] is True
-
-    # (b) CancelledError during a step delay -> CancelledError, lines reconfigured to INPUT & closed.
-    cancel_recorded: dict[str, Any] = {}
-    monkeypatch.setitem(
-        sys.modules,
-        "gpiod",
-        _make_fake_gpiod_with_chips(cancel_recorded, {"/dev/gpiochip4": "cp210x"}),
-    )
-    slow_steps = (
-        GpioPattern(pins={4: True, 5: True}, delay_s=0.0),
-        GpioPattern(pins={4: False, 5: False}, delay_s=10.0),
-        GpioPattern(pins={4: True, 5: False}, delay_s=0.0),
-    )
-    cancel_strategy = Cp210xReset(chip="/dev/gpiochip4", steps=slow_steps, settle_delay_s=0.0)
-    async with MemoryTransport() as tx:
-        task = asyncio.create_task(cancel_strategy.invoke(tx))
-        async with asyncio.timeout(1.0):
-            while "updates" not in cancel_recorded:
-                await asyncio.sleep(0.005)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-    assert cancel_recorded["reconfigured"] == {4: "INPUT", 5: "INPUT"}
-    assert cancel_recorded["closed"] is True
