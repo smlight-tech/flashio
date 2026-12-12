@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Buffer, Callable
 from types import TracebackType
-from typing import Self
+from typing import Protocol, Self, cast
 
 from flashio._validation import require_positive_int
 from flashio.errors import TransportError
@@ -17,6 +17,10 @@ __all__ = [
     "SerialWebSerialTransport",
     "WebSerialTransport",
 ]
+
+
+class _JsBuffer(Protocol):
+    def to_bytes(self) -> bytes: ...
 
 
 class WebSerialTransport:
@@ -44,9 +48,20 @@ class WebSerialTransport:
         if not self._open:
             raise TransportError("WebSerialTransport is not open")
 
-    def feed_rx(self, data: Buffer) -> None:
-        """Push incoming bytes received from the WebSerial ``ReadableStream``."""
-        self._rx.feed_data(data)
+    def feed_rx(self, data: Buffer | _JsBuffer) -> None:
+        """Push incoming bytes received from the WebSerial ``ReadableStream``.
+
+        Accepts any Python :class:`~collections.abc.Buffer` as well as a Pyodide
+        ``JsBuffer`` (e.g. a JS ``Uint8Array`` exposing ``to_bytes()``).
+        """
+        if isinstance(data, (bytes, bytearray, memoryview)):
+            self._rx.feed_data(data)
+            return
+        to_bytes = getattr(data, "to_bytes", None)
+        if callable(to_bytes):
+            self._rx.feed_data(to_bytes())
+            return
+        self._rx.feed_data(cast(Buffer, data))
 
     def feed_eof(self) -> None:
         """Signal WebSerial stream EOF / port disconnect."""
@@ -184,6 +199,7 @@ class SerialWebSerialTransport(WebSerialTransport):
         except Exception as err:
             raise TransportError(f"WebSerial set_baudrate callback failed: {err}") from err
         self._baudrate = baudrate
+        self._rx.clear()
 
     async def set_lines(self, *, dtr: bool | None = None, rts: bool | None = None) -> None:
         self._require_open()
