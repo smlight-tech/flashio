@@ -1,0 +1,13 @@
+Upstream Project: espressif/esp-flasher-stub (formerly esp-rs/esp-flasher-stub)
+Upstream URL:     https://github.com/espressif/esp-flasher-stub
+Release Tag:      v2.1.0 (published 2026-12-09)
+License:          Apache-2.0 (Copyright Espressif Systems (Shanghai) CO LTD)
+
+Bundled Release Artifacts & SHA-256 Digests:
+- esp32.json
+  sha256: a6ff782c69ef16f7459cb12de5c4ea55c97457957c8cc7aee669f91627b062b8
+- esp32s3.json
+  sha256: aa381e365a61eb8b3920e145b4731177cedfe72900d4127ea4abaf490dd5defb
+
+These artifacts are licensed under the Apache License, Version 2.0 (see the
+repository root LICENSE file). Zero GPLv2 esptool stub code is included.
