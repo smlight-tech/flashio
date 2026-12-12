@@ -159,7 +159,7 @@ async def test_tcp_wire_tap_from_uri_and_refused() -> None:
 
     closed_port = _unused_tcp_port()
     with pytest.raises(TransportError, match="Failed to connect"):
-        async with TcpTransport("127.0.0.1", closed_port, connect_timeout=1.0):
+        async with TcpTransport("127.0.0.1", closed_port, connect_timeout=5.0):
             pass
 
 

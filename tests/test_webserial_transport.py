@@ -73,51 +73,51 @@ async def test_webserial_passthrough_transport_errors() -> None:
     async def ok_write(_data: bytes) -> None:
         pass
 
-    async def te_open() -> None:
-        raise TransportError("open te")
+    async def err_open() -> None:
+        raise TransportError("open err")
 
-    async def te_close() -> None:
-        raise TransportError("close te")
+    async def err_close() -> None:
+        raise TransportError("close err")
 
-    async def te_write(_data: bytes) -> None:
-        raise TransportError("write te")
+    async def err_write(_data: bytes) -> None:
+        raise TransportError("write err")
 
-    async def te_baud(_baud: int) -> None:
-        raise TransportError("baud te")
+    async def err_baud(_baud: int) -> None:
+        raise TransportError("baud err")
 
-    async def te_lines(_dtr: bool | None, _rts: bool | None) -> None:
-        raise TransportError("lines te")
+    async def err_lines(_dtr: bool | None, _rts: bool | None) -> None:
+        raise TransportError("lines err")
 
     # WebSerialTransport passes TransportError through without double-wrapping.
-    ws_open = WebSerialTransport(write_cb=ok_write, open_cb=te_open)
-    with pytest.raises(TransportError, match=r"^open te$") as open_ei:
+    ws_open = WebSerialTransport(write_cb=ok_write, open_cb=err_open)
+    with pytest.raises(TransportError, match=r"^open err$") as open_ei:
         await ws_open.open()
     assert open_ei.value.__cause__ is None
 
-    ws_io = WebSerialTransport(write_cb=te_write, close_cb=te_close)
+    ws_io = WebSerialTransport(write_cb=err_write, close_cb=err_close)
     await ws_io.open()
-    with pytest.raises(TransportError, match=r"^write te$") as write_ei:
+    with pytest.raises(TransportError, match=r"^write err$") as write_ei:
         await ws_io.write(b"x")
     assert write_ei.value.__cause__ is None
-    with pytest.raises(TransportError, match=r"^close te$") as close_ei:
+    with pytest.raises(TransportError, match=r"^close err$") as close_ei:
         await ws_io.close()
     assert close_ei.value.__cause__ is None
 
     # SerialWebSerialTransport passes TransportError through on baud/lines/close.
     sws = SerialWebSerialTransport(
         write_cb=ok_write,
-        set_baudrate_cb=te_baud,
-        set_lines_cb=te_lines,
-        close_cb=te_close,
+        set_baudrate_cb=err_baud,
+        set_lines_cb=err_lines,
+        close_cb=err_close,
     )
     await sws.open()
-    with pytest.raises(TransportError, match=r"^baud te$") as baud_ei:
+    with pytest.raises(TransportError, match=r"^baud err$") as baud_ei:
         await sws.set_baudrate(115200)
     assert baud_ei.value.__cause__ is None
-    with pytest.raises(TransportError, match=r"^lines te$") as lines_ei:
+    with pytest.raises(TransportError, match=r"^lines err$") as lines_ei:
         await sws.set_lines(dtr=True, rts=False)
     assert lines_ei.value.__cause__ is None
-    with pytest.raises(TransportError, match=r"^lines te$") as close_lines_ei:
+    with pytest.raises(TransportError, match=r"^lines err$") as close_lines_ei:
         await sws.close()
     assert close_lines_ei.value.__cause__ is None
 

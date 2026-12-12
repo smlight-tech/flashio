@@ -382,8 +382,8 @@ def test_slzb07_reset_pattern_pulses_nrst_with_nboot_high() -> None:
     assert dict(SLZB07_RESET_PATTERN[2].pins) == {4: True, 5: True}
     assert SLZB07_RESET_PATTERN[2].delay_s == 0.0
 
-    strat = Cp210xReset(chip="/dev/gpiochip0", steps=SLZB07_RESET_PATTERN)
-    assert strat.name == "cp210x_gpio"
+    strategy = Cp210xReset(chip="/dev/gpiochip0", steps=SLZB07_RESET_PATTERN)
+    assert strategy.name == "cp210x_gpio"
 
 
 async def test_wire_tap_wrapped_tcp_transport_reconnects_on_slzb_os_reset() -> None:

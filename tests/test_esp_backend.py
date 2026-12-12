@@ -359,9 +359,9 @@ async def test_esp_classic_reset_ordering_and_cancellation() -> None:
             events.append(("clear_rx", None))
             await super().clear_rx()
 
-    strat = EspClassicReset(reset_delay_s=0.0, hold_delay_s=0.0, settle_delay_s=0.0)
+    strategy = EspClassicReset(reset_delay_s=0.0, hold_delay_s=0.0, settle_delay_s=0.0)
     async with _RecordingTransport() as tx:
-        await strat.invoke(tx)
+        await strategy.invoke(tx)
         assert events == [
             ("lines", (False, True)),
             ("lines", (True, False)),
@@ -372,7 +372,7 @@ async def test_esp_classic_reset_ordering_and_cancellation() -> None:
     # Rejects non-SerialControl transport
     tcp = TcpTransport("127.0.0.1", 6638)
     with pytest.raises(BootloaderEntryError, match="SerialControl"):
-        await strat.invoke(tcp)
+        await strategy.invoke(tcp)
 
     # Releases lines in finally on mid-sequence cancellation
     cancel_events: list[tuple[bool | None, bool | None]] = []
