@@ -14,10 +14,11 @@ from urllib.parse import urlparse
 
 from flashio._validation import require_positive_float
 from flashio.errors import TransportError
-from flashio.transport.base import RxBuffer
+from flashio.transport.base import ByteTransport, RxBuffer
 
 __all__ = [
     "TcpTransport",
+    "unwrap_tcp_transport",
 ]
 
 _SUPPORTED_SCHEMES = frozenset({"socket", "tcp"})
@@ -233,3 +234,15 @@ class TcpTransport:
         tb: TracebackType | None,
     ) -> None:
         await self.close()
+
+
+def unwrap_tcp_transport(transport: ByteTransport) -> TcpTransport | None:
+    """Return the underlying :class:`TcpTransport` if *transport* is one or wraps one via ``.inner``."""
+    seen: set[int] = set()
+    cur: object = transport
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, TcpTransport):
+            return cur
+        cur = getattr(cur, "inner", None)
+    return None

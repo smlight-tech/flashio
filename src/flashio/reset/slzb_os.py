@@ -30,7 +30,7 @@ from flashio._validation import (
 )
 from flashio.errors import BootloaderEntryError, TransportError
 from flashio.transport.base import ByteTransport
-from flashio.transport.tcp import TcpTransport
+from flashio.transport.tcp import unwrap_tcp_transport
 
 __all__ = [
     "SlzbOsResetStrategy",
@@ -239,8 +239,9 @@ class SlzbOsResetStrategy:
             parse_action_response(version, status, body)
             if self._settle_s > 0:
                 await asyncio.sleep(self._settle_s)
-            if isinstance(transport, TcpTransport) and not transport.is_connected:
-                await transport.reconnect()
+            tcp_inner = unwrap_tcp_transport(transport)
+            if tcp_inner is not None and not tcp_inner.is_connected:
+                await tcp_inner.reconnect()
             await transport.clear_rx()
         except BootloaderEntryError:
             raise

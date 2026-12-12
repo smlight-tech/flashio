@@ -19,19 +19,23 @@ from wirespec.slzb import SlzbHttpRequest, SlzbOsApiVersion
 
 from flashio import (
     SLZB07_RESET_PATTERN,
+    AppInfo,
     BackendRegistry,
+    BootloaderEntryError,
     Cp210xGpioResetStrategy,
     EraseMode,
     FirmwareImage,
     FlashSession,
     ImageError,
     MemoryTransport,
+    ProbeRegistry,
     SblBackend,
     SerialTransport,
     SlzbOsResetStrategy,
     Stage,
     TargetInfo,
     TcpTransport,
+    WireTapTransport,
     flash_sync,
     transport_from_url,
 )
@@ -374,3 +378,144 @@ def test_slzb07_reset_pattern_pulses_nrst_with_nboot_high() -> None:
 
     strat = Cp210xGpioResetStrategy(chip="/dev/gpiochip0", steps=SLZB07_RESET_PATTERN)
     assert strat.name == "cp210x_gpio"
+
+
+async def test_wire_tap_wrapped_tcp_transport_reconnects_on_slzb_os_reset() -> None:
+    """TCP reconnect works transparently when TcpTransport is wrapped in WireTapTransport."""
+    conn_count = 0
+    first_writer: asyncio.StreamWriter | None = None
+
+    async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal conn_count, first_writer
+        conn_count += 1
+        if conn_count == 1:
+            first_writer = writer
+            await reader.read(16)
+            return
+        data = await reader.readexactly(4)
+        assert data == b"SYNC"
+        writer.write(b"OK")
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(_handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+
+    class _DroppingSlzbOsReset(SlzbOsResetStrategy):
+        async def _send_request(self, request: SlzbHttpRequest) -> tuple[int, bytes]:
+            del request
+            if first_writer is not None:
+                first_writer.close()
+                await first_writer.wait_closed()
+            return 200, b'{"ok":true}'
+
+    reset = _DroppingSlzbOsReset("127.0.0.1", api_version=SlzbOsApiVersion.V3, settle_s=0.05)
+    reg = BackendRegistry()
+    rec = _RecordingBackend()
+    reg.register(rec)
+    image = FirmwareImage.from_bytes(b"\xde\xad\xbe\xef", format=FirmwareFormat.RAW_BIN)
+    tx_log = bytearray()
+    rx_log = bytearray()
+
+    try:
+        async with WireTapTransport(
+            TcpTransport("127.0.0.1", port),
+            on_tx=tx_log.extend,
+            on_rx=rx_log.extend,
+        ) as tapped:
+            assert tapped.is_connected is True
+            session = FlashSession(tapped, reset=reset, backends=reg)
+            result = await session.flash(image, backend="rec", entry_mode="hardware_only")
+            assert result.bytes_written == 4
+    finally:
+        server.close()
+        await server.wait_closed()
+
+    assert conn_count == 2
+    assert bytes(tx_log) == b"SYNC"
+    assert bytes(rx_log) == b"OK"
+    assert rec.connect_calls == 1
+
+
+async def test_flash_session_auto_fallback_after_tcp_reconnect() -> None:
+    """TCP drop during connect() -> reconnect -> target in app mode -> app-probe fallback succeeds."""
+    conn_count = 0
+    in_bootloader = False
+
+    async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal conn_count, in_bootloader
+        conn_count += 1
+        if conn_count == 1:
+            # Drop immediately on first byte to simulate mid-connect TCP drop.
+            await reader.read(4)
+            writer.close()
+            await writer.wait_closed()
+            return
+        # Connection 2: start in application mode, then switch to bootloader on b"BOOT".
+        while True:
+            cmd = await reader.read(4)
+            if not cmd:
+                break
+            if cmd == b"SYNC":
+                writer.write(b"OK" if in_bootloader else b"NO")
+            elif cmd == b"PROB":
+                writer.write(b"AP")
+            elif cmd == b"BOOT":
+                in_bootloader = True
+                writer.write(b"BL")
+            await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(_handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+
+    class _AppAwareBackend(_RecordingBackend):
+        async def connect(self, transport: ByteTransport) -> None:
+            self.connect_calls += 1
+            await transport.write(b"SYNC")
+            reply = await transport.read_exact(2, timeout=1.0)
+            if reply != b"OK":
+                raise BootloaderEntryError(f"Expected bootloader OK, got {reply!r}")
+
+    class _FakeAppProbe:
+        name: str = "fake_app"
+        default_baudrates: tuple[int, ...] = (115200,)
+
+        async def probe(self, transport: ByteTransport, *, timeout: float = 1.0) -> AppInfo | None:
+            await transport.write(b"PROB")
+            reply = await transport.read_exact(2, timeout=timeout)
+            if reply == b"AP":
+                return AppInfo(protocol="fake_app", bootloader_backend="rec")
+            return None
+
+        async def enter_bootloader(self, transport: ByteTransport) -> int | None:
+            await transport.write(b"BOOT")
+            reply = await transport.read_exact(2, timeout=1.0)
+            assert reply == b"BL"
+            return None
+
+    backends = BackendRegistry()
+    backend = _AppAwareBackend()
+    backends.register(backend)
+    probes = ProbeRegistry()
+    probes.register(_FakeAppProbe())
+    image = FirmwareImage.from_bytes(b"\x01\x02\x03\x04", format=FirmwareFormat.RAW_BIN)
+
+    try:
+        async with TcpTransport("127.0.0.1", port) as tcp:
+            session = FlashSession(tcp, backends=backends, probes=probes)
+            result = await session.flash(image, backend="rec", entry_mode="auto")
+            assert result.bytes_written == 4
+            assert result.probe is not None
+            assert result.probe.entered_bootloader is True
+    finally:
+        server.close()
+        await server.wait_closed()
+
+    assert conn_count == 2
+    assert in_bootloader is True
+    # 1: initial connect (dropped), 2: post-reconnect connect (app mode -> BootloaderEntryError),
+    # 3: post-app-probe connect (bootloader mode -> OK).
+    assert backend.connect_calls == 3

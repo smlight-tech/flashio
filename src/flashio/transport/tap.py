@@ -62,6 +62,20 @@ class WireTapTransport:
     async def clear_rx(self) -> None:
         await self.inner.clear_rx()
 
+    @property
+    def is_connected(self) -> bool:
+        """Delegate connection-liveness checks to the wrapped transport when supported."""
+        return bool(getattr(self.inner, "is_connected", True))
+
+    async def reconnect(self) -> None:
+        """Delegate ``reconnect()`` to the wrapped transport when supported, else close and reopen."""
+        inner_reconnect = getattr(self.inner, "reconnect", None)
+        if callable(inner_reconnect):
+            await inner_reconnect()
+            return
+        await self.close()
+        await self.open()
+
     async def __aenter__(self) -> Self:
         await self.open()
         return self

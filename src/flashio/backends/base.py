@@ -53,7 +53,14 @@ class BootloaderBackend(Protocol):
         *,
         mode: EraseMode = "full",
     ) -> None:
-        """Erase the flash regions required for ``image``."""
+        """Erase the flash regions required for ``image``.
+
+        ``mode="full"`` performs a full-bank erase where supported (e.g., TI SBL), while
+        ``mode="image"`` restricts erasure to sectors touched by ``image`` (preserving NVM/NVS).
+        Backends whose write protocol erases sectors on-the-fly (Gecko XMODEM, ESP ``FLASH_BEGIN``)
+        treat both modes as a no-op; full-chip ESP erase requires calling
+        :meth:`~flashio.backends.esp.EspBackend.erase_flash` explicitly.
+        """
 
     async def write(
         self,

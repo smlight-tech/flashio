@@ -632,7 +632,10 @@ class EspBackend:
         *,
         mode: EraseMode = "full",
     ) -> None:
-        """No-op: ESP ROM/stub ``FLASH_BEGIN`` / ``FLASH_DEFL_BEGIN`` erases target sectors on write."""
+        """No-op for both ``"full"`` and ``"image"``: ESP32 always defers sector erasure to
+        ``FLASH_BEGIN`` / ``FLASH_DEFL_BEGIN`` so app-only flashes never wipe the bootloader or
+        partition table. Call :meth:`erase_flash` explicitly for a full-chip erase.
+        """
         if mode not in ("full", "image"):
             raise ValueError(f"Unsupported erase mode: {mode!r}")
         del transport, image

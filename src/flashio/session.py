@@ -28,7 +28,7 @@ from flashio.probes.base import AppProbe, ProbeRegistry
 from flashio.profiles import ProfileRegistry
 from flashio.reset.base import NoopResetStrategy, ResetStrategy
 from flashio.transport.base import ByteTransport, SerialControl
-from flashio.transport.tcp import TcpTransport
+from flashio.transport.tcp import unwrap_tcp_transport
 
 __all__ = [
     "EntryMode",
@@ -173,15 +173,25 @@ class FlashSession:
         _emit(Stage.ENTRY, 1, 1)
 
         _emit(Stage.CONNECT, 0, 1)
-        if isinstance(self.transport, TcpTransport) and not self.transport.is_connected:
-            await self.transport.reconnect()
+        tcp_inner = unwrap_tcp_transport(self.transport)
+        if tcp_inner is not None and not tcp_inner.is_connected:
+            await tcp_inner.reconnect()
         try:
             await driver.connect(self.transport)
-        except (BootloaderEntryError, TransportError):
-            if isinstance(self.transport, TcpTransport) and not self.transport.is_connected:
-                await self.transport.reconnect()
-                await driver.connect(self.transport)
-            else:
+        except (BootloaderEntryError, TransportError) as first_err:
+            if tcp_inner is not None and not tcp_inner.is_connected:
+                await tcp_inner.reconnect()
+                try:
+                    await driver.connect(self.transport)
+                except BootloaderEntryError:
+                    if entry_mode != "auto" or probe_result is not None:
+                        raise
+                    probe_result = await self._enter_via_app_probe(
+                        driver_name=driver.name,
+                        probe_names=probe_names,
+                    )
+                    await driver.connect(self.transport)
+            elif isinstance(first_err, BootloaderEntryError):
                 if entry_mode != "auto" or probe_result is not None:
                     raise
                 probe_result = await self._enter_via_app_probe(
@@ -189,6 +199,8 @@ class FlashSession:
                     probe_names=probe_names,
                 )
                 await driver.connect(self.transport)
+            else:
+                raise
         _emit(Stage.CONNECT, 1, 1)
 
         _emit(Stage.IDENTIFY, 0, 1)
