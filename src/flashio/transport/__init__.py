@@ -8,9 +8,9 @@ from __future__ import annotations
 from .base import ByteTransport, RxBuffer, SerialControl, Transport
 from .memory import MemoryTransport
 from .serial import SerialTransport
-from .tap import WireTapTransport
+from .tap import SerialWireTapTransport, WireTapTransport, wire_tap
 from .tcp import TcpTransport
-from .webserial import WebSerialTransport
+from .webserial import SerialWebSerialTransport, WebSerialTransport
 
 __all__ = [
     "ByteTransport",
@@ -18,8 +18,11 @@ __all__ = [
     "RxBuffer",
     "SerialControl",
     "SerialTransport",
+    "SerialWebSerialTransport",
+    "SerialWireTapTransport",
     "TcpTransport",
     "Transport",
     "WebSerialTransport",
     "WireTapTransport",
+    "wire_tap",
 ]

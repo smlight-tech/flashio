@@ -9,19 +9,22 @@ from collections.abc import Awaitable, Buffer, Callable
 from types import TracebackType
 from typing import Self
 
+from flashio._validation import require_positive_int
 from flashio.errors import TransportError
 from flashio.transport.base import RxBuffer
 
 __all__ = [
+    "SerialWebSerialTransport",
     "WebSerialTransport",
 ]
 
 
 class WebSerialTransport:
-    """Adapter bridging browser WebSerial JS callbacks to :class:`~flashio.transport.base.SerialControl`.
+    """Adapter bridging browser WebSerial JS callbacks to :class:`~flashio.transport.base.ByteTransport`.
 
     The host JS/Pyodide layer pushes incoming ``ReadableStream`` chunks via :meth:`feed_rx`
-    and supplies async callbacks for outbound writes and optional baudrate/signal control.
+    and supplies async callbacks for outbound writes. Use :class:`SerialWebSerialTransport`
+    when baudrate and DTR/RTS signal callbacks are available.
     """
 
     def __init__(
@@ -30,14 +33,10 @@ class WebSerialTransport:
         write_cb: Callable[[bytes], Awaitable[None]],
         open_cb: Callable[[], Awaitable[None]] | None = None,
         close_cb: Callable[[], Awaitable[None]] | None = None,
-        set_baudrate_cb: Callable[[int], Awaitable[None]] | None = None,
-        set_lines_cb: Callable[[bool | None, bool | None], Awaitable[None]] | None = None,
     ) -> None:
         self._write_cb = write_cb
         self._open_cb = open_cb
         self._close_cb = close_cb
-        self._set_baudrate_cb = set_baudrate_cb
-        self._set_lines_cb = set_lines_cb
         self._rx = RxBuffer()
         self._open = False
 
@@ -54,18 +53,32 @@ class WebSerialTransport:
         self._rx.feed_eof()
 
     async def open(self) -> None:
+        if self._open:
+            raise TransportError("WebSerialTransport is already open")
         self._rx = RxBuffer()
         if self._open_cb is not None:
-            await self._open_cb()
+            try:
+                await self._open_cb()
+            except TransportError:
+                raise
+            except Exception as err:
+                raise TransportError(f"WebSerial open callback failed: {err}") from err
         self._open = True
 
     async def close(self, *, clear_lines: bool = True) -> None:
-        if clear_lines and self._open and self._set_lines_cb is not None:
-            await self._set_lines_cb(False, False)
+        del clear_lines
+        if not self._open:
+            self._rx.feed_eof()
+            return
         self._open = False
         self._rx.feed_eof()
         if self._close_cb is not None:
-            await self._close_cb()
+            try:
+                await self._close_cb()
+            except TransportError:
+                raise
+            except Exception as err:
+                raise TransportError(f"WebSerial close callback failed: {err}") from err
 
     async def read(self, n: int = -1, *, timeout: float | None = None) -> bytes:
         self._require_open()
@@ -77,7 +90,12 @@ class WebSerialTransport:
 
     async def write(self, data: Buffer) -> None:
         self._require_open()
-        await self._write_cb(bytes(memoryview(data).cast("B")))
+        try:
+            await self._write_cb(bytes(memoryview(data).cast("B")))
+        except TransportError:
+            raise
+        except Exception as err:
+            raise TransportError(f"WebSerial write callback failed: {err}") from err
 
     async def drain(self) -> None:
         self._require_open()
@@ -85,20 +103,6 @@ class WebSerialTransport:
     async def clear_rx(self) -> None:
         self._require_open()
         self._rx.clear()
-
-    async def set_baudrate(self, baudrate: int) -> None:
-        self._require_open()
-        if isinstance(baudrate, bool) or baudrate <= 0:
-            raise ValueError(f"baudrate must be a positive int, got {baudrate!r}")
-        if self._set_baudrate_cb is None:
-            raise TransportError("WebSerialTransport was not configured with a baudrate callback")
-        await self._set_baudrate_cb(baudrate)
-
-    async def set_lines(self, *, dtr: bool | None = None, rts: bool | None = None) -> None:
-        self._require_open()
-        if self._set_lines_cb is None:
-            raise TransportError("WebSerialTransport was not configured with a line-control callback")
-        await self._set_lines_cb(dtr, rts)
 
     async def __aenter__(self) -> Self:
         await self.open()
@@ -111,3 +115,81 @@ class WebSerialTransport:
         tb: TracebackType | None,
     ) -> None:
         await self.close()
+
+
+class SerialWebSerialTransport(WebSerialTransport):
+    """WebSerial transport with :class:`~flashio.transport.base.SerialControl` baudrate and line callbacks."""
+
+    def __init__(
+        self,
+        *,
+        write_cb: Callable[[bytes], Awaitable[None]],
+        set_baudrate_cb: Callable[[int], Awaitable[None]],
+        set_lines_cb: Callable[[bool | None, bool | None], Awaitable[None]],
+        open_cb: Callable[[], Awaitable[None]] | None = None,
+        close_cb: Callable[[], Awaitable[None]] | None = None,
+        baudrate: int | None = None,
+    ) -> None:
+        super().__init__(write_cb=write_cb, open_cb=open_cb, close_cb=close_cb)
+        self._set_baudrate_cb = set_baudrate_cb
+        self._set_lines_cb = set_lines_cb
+        self._baudrate: int | None = None if baudrate is None else require_positive_int(baudrate, "baudrate")
+
+    @property
+    def baudrate(self) -> int | None:
+        return self._baudrate
+
+    async def close(self, *, clear_lines: bool = True) -> None:
+        if not self._open:
+            self._rx.feed_eof()
+            return
+        self._open = False
+        lines_err: tuple[TransportError, Exception | None] | None = None
+        close_err: tuple[TransportError, Exception | None] | None = None
+        try:
+            if clear_lines:
+                try:
+                    await self._set_lines_cb(False, False)
+                except TransportError as err:
+                    lines_err = (err, None)
+                except Exception as err:
+                    lines_err = (TransportError(f"WebSerial set_lines callback failed: {err}"), err)
+        finally:
+            self._rx.feed_eof()
+            if self._close_cb is not None:
+                try:
+                    await self._close_cb()
+                except TransportError as err:
+                    close_err = (err, None)
+                except Exception as err:
+                    close_err = (TransportError(f"WebSerial close callback failed: {err}"), err)
+        if lines_err is not None:
+            exc, cause = lines_err
+            if cause is not None:
+                raise exc from cause
+            raise exc
+        if close_err is not None:
+            exc, cause = close_err
+            if cause is not None:
+                raise exc from cause
+            raise exc
+
+    async def set_baudrate(self, baudrate: int) -> None:
+        self._require_open()
+        baudrate = require_positive_int(baudrate, "baudrate")
+        try:
+            await self._set_baudrate_cb(baudrate)
+        except TransportError:
+            raise
+        except Exception as err:
+            raise TransportError(f"WebSerial set_baudrate callback failed: {err}") from err
+        self._baudrate = baudrate
+
+    async def set_lines(self, *, dtr: bool | None = None, rts: bool | None = None) -> None:
+        self._require_open()
+        try:
+            await self._set_lines_cb(dtr, rts)
+        except TransportError:
+            raise
+        except Exception as err:
+            raise TransportError(f"WebSerial set_lines callback failed: {err}") from err

@@ -10,59 +10,88 @@ from collections.abc import Buffer
 from types import TracebackType
 from typing import Protocol, Self, runtime_checkable
 
+from flashio._validation import require_positive_int
 from flashio.errors import TransportError
 
 __all__ = [
+    "DEFAULT_RX_BUFFER_MAX_BYTES",
     "ByteTransport",
     "RxBuffer",
     "SerialControl",
     "Transport",
 ]
 
+DEFAULT_RX_BUFFER_MAX_BYTES = 1024 * 1024
+_COMPACT_THRESHOLD = 4096
+
 
 class RxBuffer:
-    """Push-in / pull-out async byte buffer with race-free ``clear()`` and immediate EOF wakeup."""
+    """Bounded push-in / pull-out async byte buffer with O(1) cursor reads and immediate EOF wakeup."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_bytes: int = DEFAULT_RX_BUFFER_MAX_BYTES) -> None:
+        self._max_bytes = require_positive_int(max_bytes, "max_bytes")
         self._buf = bytearray()
+        self._pos = 0
         self._event = asyncio.Event()
         self._eof = False
 
     def feed_data(self, data: Buffer) -> None:
         raw = bytes(memoryview(data).cast("B"))
-        if raw:
+        if not raw:
+            return
+        if len(raw) >= self._max_bytes:
+            self._buf = bytearray(raw[-self._max_bytes :])
+            self._pos = 0
+        else:
+            unread = len(self._buf) - self._pos
+            overflow = unread + len(raw) - self._max_bytes
+            if overflow > 0:
+                self._pos += overflow
             self._buf.extend(raw)
-            self._event.set()
+            self._maybe_compact()
+        self._event.set()
+
+    def _maybe_compact(self) -> None:
+        if self._pos >= len(self._buf):
+            self._buf.clear()
+            self._pos = 0
+        elif self._pos >= _COMPACT_THRESHOLD and self._pos * 2 >= len(self._buf):
+            del self._buf[: self._pos]
+            self._pos = 0
 
     def feed_eof(self) -> None:
         self._eof = True
         self._event.set()
 
     def clear(self) -> int:
-        dropped = len(self._buf)
+        dropped = len(self._buf) - self._pos
         self._buf.clear()
+        self._pos = 0
         if not self._eof:
             self._event.clear()
         return dropped
 
     def __len__(self) -> int:
-        return len(self._buf)
+        return len(self._buf) - self._pos
 
     async def read(self, n: int = -1, *, timeout: float | None = None) -> bytes:
         if n == 0:
             return b""
         async with asyncio.timeout(timeout):
-            while not self._buf and not self._eof:
+            while self._pos >= len(self._buf) and not self._eof:
                 self._event.clear()
                 await self._event.wait()
 
-        if not self._buf:
+        unread = len(self._buf) - self._pos
+        if unread <= 0:
             return b""
 
-        count = len(self._buf) if n < 0 else min(n, len(self._buf))
-        chunk = bytes(self._buf[:count])
-        del self._buf[:count]
-        if not self._buf and not self._eof:
+        count = unread if n < 0 else min(n, unread)
+        end = self._pos + count
+        chunk = bytes(self._buf[self._pos : end])
+        self._pos = end
+        self._maybe_compact()
+        if self._pos >= len(self._buf) and not self._eof:
             self._event.clear()
         return chunk
 
@@ -120,6 +149,10 @@ class ByteTransport(Protocol):
 @runtime_checkable
 class SerialControl(ByteTransport, Protocol):
     """Optional serial line-control capability for UART and WebSerial transports."""
+
+    @property
+    def baudrate(self) -> int | None:
+        """Current UART baudrate if known, else ``None``."""
 
     async def set_baudrate(self, baudrate: int) -> None:
         """Change the UART baudrate."""
