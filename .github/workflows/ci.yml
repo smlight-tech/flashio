@@ -41,6 +41,7 @@ jobs:
   cross-platform-tests:
     name: Tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -58,5 +59,6 @@ jobs:
         shell: bash
         run: uv run mypy --strict src tests
       - name: Run pytest
+        timeout-minutes: 5
         shell: bash
-        run: uv run pytest -W error -q
+        run: uv run pytest -W error -v -o faulthandler_timeout=30
