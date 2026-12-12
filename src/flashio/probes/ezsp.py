@@ -300,7 +300,7 @@ class _AshSession:
                             f"(expected 0x{int(expected_cmd):04X})"
                         )
         except TimeoutError as err:
-            if allow_ack_only_reboot:
+            if allow_ack_only_reboot and got_ack:
                 return None
             dropped = self._deframer.dropped_frames
             detail = f" (dropped {dropped} malformed ASH frames)" if dropped else ""

@@ -741,3 +741,75 @@ async def test_flash_session_auto_mode_does_not_repeat_app_probe_sweep() -> None
     assert probe.enter_calls == 1
     assert probe.probed_bauds == [115200, 460800]
     assert backend.events == ["connect"]
+
+
+async def test_probe_sweep_isolates_probe_timeout_and_enforces_deadline() -> None:
+    import asyncio
+
+    from flashio.probes._sweep import probe_with_sweep
+
+    class _LeakyTimeoutProbe:
+        name = "leaky_timeout"
+        default_baudrates = (115200, 460800)
+
+        def __init__(self) -> None:
+            self.probed_bauds: list[int] = []
+
+        async def probe(self, transport: ByteTransport) -> AppInfo | None:
+            assert isinstance(transport, MemoryTransport)
+            self.probed_bauds.append(transport.baudrate)
+            raise TimeoutError("individual probe timed out")
+
+        async def enter_bootloader(self, transport: ByteTransport) -> int | None:
+            del transport
+            return None
+
+    class _GoodProbe:
+        name = "good_app"
+        default_baudrates = (115200,)
+
+        async def probe(self, transport: ByteTransport) -> AppInfo | None:
+            del transport
+            return AppInfo(protocol=self.name, version="1.0.0", bootloader_backend="dummy")
+
+        async def enter_bootloader(self, transport: ByteTransport) -> int | None:
+            del transport
+            return 115200
+
+    for sweep_timeout in (None, 5.0):
+        leaky = _LeakyTimeoutProbe()
+        good = _GoodProbe()
+        probes = ProbeRegistry()
+        probes.register(leaky)
+        probes.register(good)
+
+        async with MemoryTransport(baudrate=115200) as transport:
+            matched = await probe_with_sweep(transport, probes, timeout=sweep_timeout)
+            assert matched is not None
+            matched_probe, app_info = matched
+            assert matched_probe is good
+            assert app_info.protocol == "good_app"
+            assert app_info.baudrate == 115200
+            assert leaky.probed_bauds == [115200, 460800]
+
+    # Real sweep deadline expires on a slow probe, returns None, and restores initial baudrate.
+    class _SlowProbe:
+        name = "slow_probe"
+        default_baudrates = (460800,)
+
+        async def probe(self, transport: ByteTransport) -> AppInfo | None:
+            assert isinstance(transport, MemoryTransport)
+            if transport.baudrate == 460800:
+                await asyncio.sleep(1.0)
+            return None
+
+        async def enter_bootloader(self, transport: ByteTransport) -> int | None:
+            del transport
+            return None
+
+    slow_probes = ProbeRegistry()
+    slow_probes.register(_SlowProbe())
+    async with MemoryTransport(baudrate=57600) as transport:
+        matched = await probe_with_sweep(transport, slow_probes, timeout=0.05)
+        assert matched is None
+        assert transport.baudrate == 57600

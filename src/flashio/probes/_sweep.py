@@ -53,7 +53,11 @@ async def probe_with_sweep(
                         await serial_transport.set_baudrate(baud)
                         baud_changed = True
                     await transport.clear_rx()
-                    app = await probe.probe(transport)
+                    try:
+                        app = await probe.probe(transport)
+                    except TimeoutError:
+                        _LOGGER.debug("Probe %s timed out at %d baud", probe.name, baud)
+                        app = None
                     if app is not None:
                         if app.baudrate is None:
                             app = replace(app, baudrate=baud)
@@ -61,7 +65,11 @@ async def probe_with_sweep(
                         return probe, app
             else:
                 await transport.clear_rx()
-                app = await probe.probe(transport)
+                try:
+                    app = await probe.probe(transport)
+                except TimeoutError:
+                    _LOGGER.debug("Probe %s timed out", probe.name)
+                    app = None
                 if app is not None:
                     if app.baudrate is None and serial_transport is not None:
                         app = replace(app, baudrate=serial_transport.baudrate)
@@ -72,12 +80,13 @@ async def probe_with_sweep(
     matched: tuple[AppProbe, AppInfo] | None = None
     try:
         if timeout is not None:
-            async with asyncio.timeout(timeout):
-                matched = await _run()
+            try:
+                async with asyncio.timeout(timeout):
+                    matched = await _run()
+            except TimeoutError:
+                matched = None
         else:
             matched = await _run()
-    except TimeoutError:
-        matched = None
     finally:
         if (
             matched is None

@@ -70,6 +70,7 @@ class _FakeEzspNcp:
         bootloader_status: int = EzspStatus.SUCCESS,
         bootloader_status_len: int | None = None,
         bootloader_ack_only: bool = False,
+        bootloader_silent: bool = False,
         bootloader_invalid_cmd: bool = False,
         interleave_ack_and_callback: bool = False,
         nv3_tokens: dict[int, bytes] | None = None,
@@ -90,6 +91,7 @@ class _FakeEzspNcp:
         self.bootloader_status = bootloader_status
         self.bootloader_status_len = bootloader_status_len
         self.bootloader_ack_only = bootloader_ack_only
+        self.bootloader_silent = bootloader_silent
         self.bootloader_invalid_cmd = bootloader_invalid_cmd
         self.interleave_ack_and_callback = interleave_ack_and_callback
         self.nv3_tokens: dict[int, bytes] = dict(nv3_tokens) if nv3_tokens is not None else {}
@@ -193,6 +195,8 @@ class _FakeEzspNcp:
                 out.extend(self._emit_data(rsp))
             elif ezsp.frame_id == int(EzspCommandId.LAUNCH_STANDALONE_BOOTLOADER):
                 self.bootloader_modes.append(ezsp.payload[0])
+                if self.bootloader_silent:
+                    continue
                 if self.bootloader_ack_only:
                     out.extend(encode_ack(self._ncp_ack_num))
                 elif self.bootloader_invalid_cmd:
@@ -480,6 +484,16 @@ async def test_ezsp_enter_bootloader_failures() -> None:
         eof_transport.feed_eof()
         with pytest.raises(BootloaderEntryError, match="Unexpected EOF"):
             await probe.enter_bootloader(eof_transport)
+
+
+async def test_ezsp_enter_bootloader_silent_launch_raises() -> None:
+    """NCP that answers RST+version but drops launchStandaloneBootloader (no ACK, no reply) must fail."""
+    probe = EzspProbe(timeout=0.05)
+    ncp_silent_launch = _FakeEzspNcp(protocol_version=13, bootloader_silent=True)
+    async with MemoryTransport(on_write=ncp_silent_launch.feed) as transport:
+        with pytest.raises(BootloaderEntryError, match="Timed out waiting for EZSP response"):
+            await probe.enter_bootloader(transport, timeout=0.03)
+    assert ncp_silent_launch.bootloader_modes == [int(EzspBootloaderMode.STANDALONE_BOOTLOADER_RECOVERY_MODE)]
 
 
 async def test_ezsp_probe_rejects_garbage_bad_crc_ash_error_and_timeout() -> None:
