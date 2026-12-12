@@ -8,7 +8,7 @@ build-backend = "hatchling.build"
 [project]
 name = "flashio"
 dynamic = ["version"]
-description = "Async cross-silicon firmware flashing and runtime-probing I/O core."
+description = "Async cross-vendor firmware flashing and runtime-probing I/O core."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -21,14 +21,13 @@ keywords = [
     "bootloader",
     "sbl",
     "gecko",
-    "mcumgr",
     "ezsp",
     "znp",
     "spinel",
     "asyncio",
 ]
 classifiers = [
-    "Development Status :: 2 - Pre-Alpha",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
@@ -42,7 +41,7 @@ classifiers = [
 ]
 requires-python = ">=3.12"
 dependencies = [
-    "wirespec>=0.2.1",
+    "wirespec>=0.3.0",
     "sparsehex>=0.9.0",
     "pygbl>=0.1.0",
     "pyserial-asyncio-fast>=0.13; sys_platform != 'emscripten'",
@@ -58,10 +57,11 @@ crypto = [
 
 [dependency-groups]
 dev = [
-    "pytest>=8.0",
-    "pytest-asyncio>=0.24",
-    "ruff>=0.4",
-    "mypy>=1.10",
+    "pytest>=8.3",
+    "pytest-asyncio>=0.25",
+    "pytest-cov>=6.0",
+    "ruff>=0.9",
+    "mypy>=1.14",
 ]
 ci = [
     { include-group = "dev" },
@@ -121,7 +121,5 @@ module = [
     "serial_asyncio_fast",
     "gpiod",
     "gpiod.*",
-    "pygbl",
-    "pygbl.*",
 ]
 ignore_missing_imports = true

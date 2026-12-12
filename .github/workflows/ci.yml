@@ -6,7 +6,13 @@ name: CI
 # yamllint disable-line rule:truthy
 on:
   push:
+    branches:
+      - main
   pull_request: ~
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   shared-ci:
@@ -15,7 +21,50 @@ jobs:
       CODE_FOLDER: flashio
       PYTHON_VERSION_DEFAULT: 3.14
       PRE_COMMIT_CACHE_PATH: ~/.cache/pre-commit
-      MINIMUM_COVERAGE_PERCENTAGE: 70
+      MINIMUM_COVERAGE_PERCENTAGE: 88
       PYTHON_MATRIX: '"3.14", "3.13", "3.12"'
     secrets:
       CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+  cross-platform-typing:
+    name: Cross-platform mypy (win32 & darwin)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+      - name: Install dependencies
+        shell: bash
+        run: uv sync --group dev
+      - name: Type-check for win32
+        shell: bash
+        run: uv run mypy --strict --platform win32 src tests
+      - name: Type-check for darwin
+        shell: bash
+        run: uv run mypy --strict --platform darwin src tests
+
+  cross-platform-tests:
+    name: Tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+        python-version: ["3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install dependencies
+        shell: bash
+        run: uv sync --group dev
+      - name: Type-check
+        shell: bash
+        run: uv run mypy --strict src tests
+      - name: Run pytest
+        timeout-minutes: 5
+        shell: bash
+        run: uv run pytest -W error -v -o faulthandler_timeout=30

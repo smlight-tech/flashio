@@ -7,13 +7,14 @@ from __future__ import annotations
 
 from collections.abc import Buffer, Callable
 from types import TracebackType
-from typing import Self
+from typing import Self, overload
 
-from flashio.errors import TransportError
 from flashio.transport.base import ByteTransport, SerialControl
 
 __all__ = [
+    "SerialWireTapTransport",
     "WireTapTransport",
+    "wire_tap",
 ]
 
 
@@ -51,9 +52,9 @@ class WireTapTransport:
 
     async def write(self, data: Buffer) -> None:
         raw = bytes(memoryview(data).cast("B"))
+        await self.inner.write(raw)
         if raw and self._on_tx is not None:
             self._on_tx(raw)
-        await self.inner.write(raw)
 
     async def drain(self) -> None:
         await self.inner.drain()
@@ -61,15 +62,19 @@ class WireTapTransport:
     async def clear_rx(self) -> None:
         await self.inner.clear_rx()
 
-    async def set_baudrate(self, baudrate: int) -> None:
-        if not isinstance(self.inner, SerialControl):
-            raise TransportError("Wrapped transport does not support SerialControl")
-        await self.inner.set_baudrate(baudrate)
+    @property
+    def is_connected(self) -> bool:
+        """Delegate connection-liveness checks to the wrapped transport when supported."""
+        return bool(getattr(self.inner, "is_connected", True))
 
-    async def set_lines(self, *, dtr: bool | None = None, rts: bool | None = None) -> None:
-        if not isinstance(self.inner, SerialControl):
-            raise TransportError("Wrapped transport does not support SerialControl")
-        await self.inner.set_lines(dtr=dtr, rts=rts)
+    async def reconnect(self) -> None:
+        """Delegate ``reconnect()`` to the wrapped transport when supported, else close and reopen."""
+        inner_reconnect = getattr(self.inner, "reconnect", None)
+        if callable(inner_reconnect):
+            await inner_reconnect()
+            return
+        await self.close()
+        await self.open()
 
     async def __aenter__(self) -> Self:
         await self.open()
@@ -82,3 +87,59 @@ class WireTapTransport:
         tb: TracebackType | None,
     ) -> None:
         await self.close()
+
+
+class SerialWireTapTransport(WireTapTransport):
+    """Wrap a :class:`SerialControl` transport to observe TX/RX bytes while preserving serial control."""
+
+    def __init__(
+        self,
+        inner: SerialControl,
+        *,
+        on_tx: Callable[[bytes], None] | None = None,
+        on_rx: Callable[[bytes], None] | None = None,
+    ) -> None:
+        if not isinstance(inner, SerialControl):
+            raise TypeError("SerialWireTapTransport requires a SerialControl-capable transport")
+        super().__init__(inner, on_tx=on_tx, on_rx=on_rx)
+        self._serial_inner: SerialControl = inner
+
+    @property
+    def baudrate(self) -> int | None:
+        return self._serial_inner.baudrate
+
+    async def set_baudrate(self, baudrate: int) -> None:
+        await self._serial_inner.set_baudrate(baudrate)
+
+    async def set_lines(self, *, dtr: bool | None = None, rts: bool | None = None) -> None:
+        await self._serial_inner.set_lines(dtr=dtr, rts=rts)
+
+
+@overload
+def wire_tap(
+    inner: SerialControl,
+    *,
+    on_tx: Callable[[bytes], None] | None = None,
+    on_rx: Callable[[bytes], None] | None = None,
+) -> SerialWireTapTransport: ...
+
+
+@overload
+def wire_tap(
+    inner: ByteTransport,
+    *,
+    on_tx: Callable[[bytes], None] | None = None,
+    on_rx: Callable[[bytes], None] | None = None,
+) -> WireTapTransport: ...
+
+
+def wire_tap(
+    inner: ByteTransport,
+    *,
+    on_tx: Callable[[bytes], None] | None = None,
+    on_rx: Callable[[bytes], None] | None = None,
+) -> WireTapTransport:
+    """Wrap *inner* in :class:`SerialWireTapTransport` when it supports :class:`SerialControl`."""
+    if isinstance(inner, SerialControl):
+        return SerialWireTapTransport(inner, on_tx=on_tx, on_rx=on_rx)
+    return WireTapTransport(inner, on_tx=on_tx, on_rx=on_rx)

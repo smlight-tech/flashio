@@ -9,18 +9,23 @@ from .base import (
     BACKEND_ENTRY_POINT_GROUP,
     BackendRegistry,
     BootloaderBackend,
-    GeckoBackend,
-    McumgrBackend,
+    EraseMode,
     WriteProgressCallback,
 )
-from .ti_sbl import TiSblBackend
+from .esp import EspBackend, StubImage, default_esp_stub
+from .gecko import GeckoBackend
+from .sbl import DEFAULT_COALESCE_GAP, SblBackend
 
 __all__ = [
     "BACKEND_ENTRY_POINT_GROUP",
+    "DEFAULT_COALESCE_GAP",
     "BackendRegistry",
     "BootloaderBackend",
+    "EraseMode",
+    "EspBackend",
     "GeckoBackend",
-    "McumgrBackend",
-    "TiSblBackend",
+    "SblBackend",
+    "StubImage",
     "WriteProgressCallback",
+    "default_esp_stub",
 ]

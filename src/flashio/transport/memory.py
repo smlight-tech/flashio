@@ -111,6 +111,7 @@ class MemoryTransport:
             raise ValueError(f"baudrate must be a positive int, got {baudrate!r}")
         self.baudrate = baudrate
         self.baudrate_history.append(baudrate)
+        await self.clear_rx()
 
     async def set_lines(self, *, dtr: bool | None = None, rts: bool | None = None) -> None:
         self._require_open()

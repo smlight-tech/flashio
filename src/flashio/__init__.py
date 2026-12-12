@@ -5,10 +5,29 @@
 
 from __future__ import annotations
 
+import logging
 from importlib.metadata import version
 
-from . import backends, errors, events, firmware, probes, profiles, reset, session, transport
-from .backends import BackendRegistry, BootloaderBackend, TiSblBackend
+from wirespec import FirmwareFormat, MemoryRegion, SiliconMemoryMap, SiliconProfile
+from wirespec.mt import MtCap
+from wirespec.runtime import RuntimeCap, RuntimeHeader, RuntimeMode, ZsCapsInfo
+from wirespec.sbl_f2 import CpuId
+from wirespec.slzb import SlzbOsApiVersion
+
+from . import backends, errors, events, firmware, probes, profiles, reset, runtime, session, sync, transport
+from .backends import (
+    BACKEND_ENTRY_POINT_GROUP,
+    DEFAULT_COALESCE_GAP,
+    BackendRegistry,
+    BootloaderBackend,
+    EraseMode,
+    EspBackend,
+    GeckoBackend,
+    SblBackend,
+    StubImage,
+    WriteProgressCallback,
+    default_esp_stub,
+)
 from .errors import (
     BootloaderEntryError,
     FlasherError,
@@ -20,41 +39,127 @@ from .errors import (
     VerificationError,
 )
 from .events import AppInfo, FlashResult, ProbeResult, ProgressCallback, ProgressEvent, Stage, TargetInfo
-from .firmware import FirmwareImage
-from .probes import AppProbe, ProbeRegistry
-from .profiles import ProfileRegistry
-from .reset import CallbackResetStrategy, NoopResetStrategy, ResetStrategy
-from .session import EntryMode, FlashSession, RuntimeSession
+from .firmware import FirmwareImage, ImageSegment
+from .probes import (
+    PROBE_ENTRY_POINT_GROUP,
+    AppProbe,
+    EzspProbe,
+    EzspProbeResult,
+    GeckoBootloaderProbe,
+    ProbeRegistry,
+    SpinelProbe,
+    SpinelProbeResult,
+    ZeroStackProbe,
+    ZeroStackRuntimeInfo,
+    ZnpProbe,
+    ZnpProbeResult,
+    write_eui64,
+)
+from .profiles import (
+    PROFILE_ENTRY_POINT_GROUP,
+    SMHUB_CC_PROFILE,
+    SMHUB_EFR_PROFILE,
+    SMHUB_PROFILES,
+    SMHUB_USER_PROFILE,
+    BoardProfile,
+    ProfileRegistry,
+)
+from .reset import (
+    SLZB07_GPIO_PATTERN,
+    SLZB07_RESET_PATTERN,
+    Bsl2Reset,
+    CallbackReset,
+    Cp210xReset,
+    DtrRtsReset,
+    EspClassicReset,
+    EspUsbJtagReset,
+    GpiodMultiChipReset,
+    GpiodPatternReset,
+    GpiodReset,
+    GpioPattern,
+    GpioStep,
+    NoopReset,
+    ResetStrategy,
+    SlzbOsReset,
+    find_gpio_line_by_name,
+    find_gpio_lines_by_name,
+    find_gpiochip_by_label,
+    find_gpiochip_for_serial_port,
+    make_active_low_boot_pattern,
+)
+from .runtime import RuntimeSession, RuntimeSwitchResult
+from .session import EntryMode, FlashSession
+from .sync import flash_sync
 from .transport import (
     ByteTransport,
     MemoryTransport,
     RxBuffer,
     SerialControl,
+    SerialTransport,
+    SerialWebSerialTransport,
+    SerialWireTapTransport,
+    TcpTransport,
     Transport,
     WebSerialTransport,
     WireTapTransport,
+    transport_from_url,
+    wire_tap,
 )
+
+logging.getLogger("flashio").addHandler(logging.NullHandler())
 
 __version__ = version("flashio")
 
 __all__ = [
+    "BACKEND_ENTRY_POINT_GROUP",
+    "DEFAULT_COALESCE_GAP",
+    "PROBE_ENTRY_POINT_GROUP",
+    "PROFILE_ENTRY_POINT_GROUP",
+    "SLZB07_GPIO_PATTERN",
+    "SLZB07_RESET_PATTERN",
+    "SMHUB_CC_PROFILE",
+    "SMHUB_EFR_PROFILE",
+    "SMHUB_PROFILES",
+    "SMHUB_USER_PROFILE",
     "AppInfo",
     "AppProbe",
     "BackendRegistry",
+    "BoardProfile",
     "BootloaderBackend",
     "BootloaderEntryError",
+    "Bsl2Reset",
     "ByteTransport",
-    "CallbackResetStrategy",
+    "CallbackReset",
+    "Cp210xReset",
+    "CpuId",
+    "DtrRtsReset",
     "EntryMode",
+    "EraseMode",
+    "EspBackend",
+    "EspClassicReset",
+    "EspUsbJtagReset",
+    "EzspProbe",
+    "EzspProbeResult",
+    "FirmwareFormat",
     "FirmwareImage",
     "FlashResult",
     "FlashSession",
     "FlashWriteError",
     "FlasherError",
+    "GeckoBackend",
+    "GeckoBootloaderProbe",
+    "GpioPattern",
+    "GpioStep",
+    "GpiodMultiChipReset",
+    "GpiodPatternReset",
+    "GpiodReset",
     "ImageError",
+    "ImageSegment",
     "ImageValidationError",
+    "MemoryRegion",
     "MemoryTransport",
-    "NoopResetStrategy",
+    "MtCap",
+    "NoopReset",
     "ProbeError",
     "ProbeRegistry",
     "ProbeResult",
@@ -62,25 +167,58 @@ __all__ = [
     "ProgressCallback",
     "ProgressEvent",
     "ResetStrategy",
+    "RuntimeCap",
+    "RuntimeHeader",
+    "RuntimeMode",
     "RuntimeSession",
+    "RuntimeSwitchResult",
     "RxBuffer",
+    "SblBackend",
     "SerialControl",
+    "SerialTransport",
+    "SerialWebSerialTransport",
+    "SerialWireTapTransport",
+    "SiliconMemoryMap",
+    "SiliconProfile",
+    "SlzbOsApiVersion",
+    "SlzbOsReset",
+    "SpinelProbe",
+    "SpinelProbeResult",
     "Stage",
+    "StubImage",
     "TargetInfo",
-    "TiSblBackend",
+    "TcpTransport",
     "Transport",
     "TransportError",
     "VerificationError",
     "WebSerialTransport",
     "WireTapTransport",
+    "WriteProgressCallback",
+    "ZeroStackProbe",
+    "ZeroStackRuntimeInfo",
+    "ZnpProbe",
+    "ZnpProbeResult",
+    "ZsCapsInfo",
     "__version__",
     "backends",
+    "default_esp_stub",
     "errors",
     "events",
+    "find_gpio_line_by_name",
+    "find_gpio_lines_by_name",
+    "find_gpiochip_by_label",
+    "find_gpiochip_for_serial_port",
     "firmware",
+    "flash_sync",
+    "make_active_low_boot_pattern",
     "probes",
     "profiles",
     "reset",
+    "runtime",
     "session",
+    "sync",
     "transport",
+    "transport_from_url",
+    "wire_tap",
+    "write_eui64",
 ]

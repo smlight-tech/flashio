@@ -13,6 +13,7 @@ repos:
     rev: v2.4.3
     hooks:
       - id: codespell
+        exclude: ^src/flashio/backends/_esp_stubs/.*\.json$
         args:
           - --skip="./.*"
           - --quiet-level=2
@@ -24,8 +25,8 @@ repos:
         args:
           - --strict
         additional_dependencies:
-          - pytest>=8.0
-          - pytest-asyncio>=0.24
-          - wirespec>=0.2.1
+          - pytest>=8.3
+          - pytest-asyncio>=0.25
+          - wirespec>=0.3.0
           - sparsehex>=0.9.0
           - pygbl>=0.1.0

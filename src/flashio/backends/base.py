@@ -5,10 +5,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
-from importlib.metadata import entry_points
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
+from flashio._registry import _Registry
 from flashio.events import TargetInfo
 from flashio.transport.base import ByteTransport
 
@@ -19,13 +19,13 @@ __all__ = [
     "BACKEND_ENTRY_POINT_GROUP",
     "BackendRegistry",
     "BootloaderBackend",
-    "GeckoBackend",
-    "McumgrBackend",
+    "EraseMode",
     "WriteProgressCallback",
 ]
 
 BACKEND_ENTRY_POINT_GROUP = "flashio.backends"
 
+EraseMode = Literal["full", "image"]
 WriteProgressCallback = Callable[[int, int], None]
 
 
@@ -45,8 +45,22 @@ class BootloaderBackend(Protocol):
     def validate(self, target: TargetInfo, image: FirmwareImage, *, force: bool = False) -> None:
         """Pre-flight validate ``image`` against ``target`` before any erase."""
 
-    async def erase(self, transport: ByteTransport, target: TargetInfo, image: FirmwareImage) -> None:
-        """Erase the flash regions required for ``image``."""
+    async def erase(
+        self,
+        transport: ByteTransport,
+        target: TargetInfo,
+        image: FirmwareImage,
+        *,
+        mode: EraseMode = "full",
+    ) -> None:
+        """Erase the flash regions required for ``image``.
+
+        ``mode="full"`` performs a full-bank erase where supported (e.g., TI SBL), while
+        ``mode="image"`` restricts erasure to sectors touched by ``image`` (preserving NVM/NVS).
+        Backends whose write protocol erases sectors on-the-fly (Gecko XMODEM, ESP ``FLASH_BEGIN``)
+        treat both modes as a no-op; full-chip ESP erase requires calling
+        :meth:`~flashio.backends.esp.EspBackend.erase_flash` explicitly.
+        """
 
     async def write(
         self,
@@ -65,108 +79,23 @@ class BootloaderBackend(Protocol):
         """Reset the target out of bootloader mode into the programmed application."""
 
 
-class BackendRegistry:
+class BackendRegistry(_Registry[BootloaderBackend]):
     """Registry for built-in and externally contributed :class:`BootloaderBackend` drivers."""
 
-    def __init__(self) -> None:
-        self._backends: dict[str, BootloaderBackend] = {}
-
-    def register(
-        self,
-        backend: BootloaderBackend,
-        *,
-        name: str | None = None,
-        replace: bool = False,
-    ) -> None:
-        key = backend.name if name is None else name
-        if not key:
-            raise ValueError("Backend name must be non-empty")
-        if not replace and key in self._backends:
-            raise ValueError(f"Backend {key!r} is already registered")
-        self._backends[key] = backend
-
-    def get(self, name: str) -> BootloaderBackend:
-        try:
-            return self._backends[name]
-        except KeyError as err:
-            raise KeyError(f"Unknown backend {name!r}") from err
-
-    def names(self) -> tuple[str, ...]:
-        return tuple(self._backends)
-
-    def __contains__(self, name: str) -> bool:
-        return name in self._backends
-
-    def __iter__(self) -> Iterator[BootloaderBackend]:
-        return iter(self._backends.values())
-
-    def load_entry_points(
-        self,
-        *,
-        group: str = BACKEND_ENTRY_POINT_GROUP,
-        replace: bool = False,
-    ) -> int:
-        """Discover and register backends advertised via ``importlib.metadata`` entry points."""
-        loaded = 0
-        for ep in entry_points(group=group):
-            obj = ep.load()
-            backend: BootloaderBackend = obj() if isinstance(obj, type) else obj
-            self.register(backend, name=ep.name, replace=replace)
-            loaded += 1
-        return loaded
+    _kind = "Backend"
+    _default_group = BACKEND_ENTRY_POINT_GROUP
+    _protocol = BootloaderBackend
 
     @classmethod
     def with_defaults(cls, *, load_plugins: bool = True) -> BackendRegistry:
         """Return a registry populated with built-in backends and optional entry-point plugins."""
-        from .ti_sbl import TiSblBackend
+        from .esp import EspBackend
+        from .gecko import GeckoBackend
+        from .sbl import SblBackend
 
         reg = cls()
-        for backend in (TiSblBackend(), GeckoBackend(), McumgrBackend()):
+        for backend in (SblBackend(), GeckoBackend(), EspBackend()):
             reg.register(backend)
         if load_plugins:
             reg.load_entry_points(replace=True)
         return reg
-
-
-class _StubBackend:
-    name: str
-
-    async def connect(self, transport: ByteTransport) -> None:
-        raise NotImplementedError(f"{type(self).__name__}.connect() is not yet implemented")
-
-    async def identify(self, transport: ByteTransport) -> TargetInfo:
-        raise NotImplementedError(f"{type(self).__name__}.identify() is not yet implemented")
-
-    def validate(self, target: TargetInfo, image: FirmwareImage, *, force: bool = False) -> None:
-        raise NotImplementedError(f"{type(self).__name__}.validate() is not yet implemented")
-
-    async def erase(self, transport: ByteTransport, target: TargetInfo, image: FirmwareImage) -> None:
-        raise NotImplementedError(f"{type(self).__name__}.erase() is not yet implemented")
-
-    async def write(
-        self,
-        transport: ByteTransport,
-        target: TargetInfo,
-        image: FirmwareImage,
-        *,
-        on_progress: WriteProgressCallback | None = None,
-    ) -> None:
-        raise NotImplementedError(f"{type(self).__name__}.write() is not yet implemented")
-
-    async def verify(self, transport: ByteTransport, target: TargetInfo, image: FirmwareImage) -> None:
-        raise NotImplementedError(f"{type(self).__name__}.verify() is not yet implemented")
-
-    async def reset(self, transport: ByteTransport, target: TargetInfo) -> None:
-        raise NotImplementedError(f"{type(self).__name__}.reset() is not yet implemented")
-
-
-class GeckoBackend(_StubBackend):
-    """Silicon Labs Gecko Bootloader (XMODEM-CRC / GBL) backend placeholder."""
-
-    name = "gecko"
-
-
-class McumgrBackend(_StubBackend):
-    """Zephyr / MCUboot SMP (mcumgr) backend placeholder."""
-
-    name = "mcumgr"
