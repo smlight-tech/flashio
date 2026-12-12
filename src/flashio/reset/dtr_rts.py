@@ -201,21 +201,26 @@ class EspUsbJtagReset:
 
         lines_released = False
         try:
-            # 1. Idle both lines.
-            await transport.set_lines(dtr=False, rts=False)
+            # 1. Deassert RTS *before* DTR so a freshly opened cdc_acm port (DTR=1, RTS=1)
+            #    never drops DTR while RTS is still asserted (which resets the USB peripheral).
+            await transport.set_lines(rts=False)
+            await transport.set_lines(dtr=False)
             if self.idle_delay_s > 0:
                 await asyncio.sleep(self.idle_delay_s)
             # 2. Assert IO0 low (DTR=True, RTS=False).
-            await transport.set_lines(dtr=True, rts=False)
+            await transport.set_lines(dtr=True)
+            await transport.set_lines(rts=False)
             if self.strap_delay_s > 0:
                 await asyncio.sleep(self.strap_delay_s)
             # 3. Latch RTS=True while DTR is high, then drop DTR while holding RTS=True.
             await transport.set_lines(rts=True)
-            await transport.set_lines(dtr=False, rts=True)
+            await transport.set_lines(dtr=False)
+            await transport.set_lines(rts=True)
             if self.reset_delay_s > 0:
                 await asyncio.sleep(self.reset_delay_s)
             # 4. Release reset so ROM samples IO0 low and enters download mode.
-            await transport.set_lines(dtr=False, rts=False)
+            await transport.set_lines(dtr=False)
+            await transport.set_lines(rts=False)
             lines_released = True
             if self.settle_delay_s > 0:
                 await asyncio.sleep(self.settle_delay_s)

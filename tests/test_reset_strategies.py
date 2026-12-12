@@ -1154,14 +1154,18 @@ async def test_esp_usb_jtag_reset_strategy_sequence_and_app_reset(monkeypatch: p
     async with _RecordingSerialTransport(events) as tx:
         await strategy.invoke(tx)
         assert events == [
-            ("set_lines", False, False),
+            ("set_lines", None, False),
+            ("set_lines", False, None),
             ("sleep", 0.1),
-            ("set_lines", True, False),
+            ("set_lines", True, None),
+            ("set_lines", None, False),
             ("sleep", 0.08),
             ("set_lines", None, True),
-            ("set_lines", False, True),
+            ("set_lines", False, None),
+            ("set_lines", None, True),
             ("sleep", 0.05),
-            ("set_lines", False, False),
+            ("set_lines", False, None),
+            ("set_lines", None, False),
             ("sleep", 0.02),
             ("clear_rx",),
         ]
