@@ -78,10 +78,6 @@ class EzspProbeResult:
     reset_code: int = 0
 
 
-def _validate_timeout(timeout: float) -> float:
-    return require_positive_float(timeout, "timeout")
-
-
 _LOGGER = logging.getLogger("flashio.probes.ezsp")
 
 
@@ -364,7 +360,7 @@ class EzspProbe:
         timeout: float = _DEFAULT_TIMEOUT,
         desired_version: int = _DEFAULT_DESIRED_VERSION,
     ) -> None:
-        self.timeout = _validate_timeout(timeout)
+        self.timeout = require_positive_float(timeout, "timeout")
         if isinstance(desired_version, bool) or not 4 <= desired_version <= 0xFF:
             raise ValueError(f"desired_version must be an integer in 4..255, got {desired_version!r}")
         self.desired_version = desired_version
@@ -376,7 +372,7 @@ class EzspProbe:
         timeout: float | None = None,
     ) -> EzspProbeResult:
         """Run ASH ``RST`` -> ``RSTACK`` -> EZSP ``version`` (+ optional ``getEui64``) handshake."""
-        effective_timeout = self.timeout if timeout is None else _validate_timeout(timeout)
+        effective_timeout = self.timeout if timeout is None else require_positive_float(timeout, "timeout")
         session = _AshSession(transport)
         ash_version, reset_code = await session.reset(timeout=effective_timeout)
         ver, extended = await session.negotiate_version(
@@ -440,7 +436,7 @@ class EzspProbe:
         timeout: float | None = None,
     ) -> int | None:
         """Command the running EZSP NCP into Gecko Standalone Bootloader recovery mode."""
-        effective_timeout = self.timeout if timeout is None else _validate_timeout(timeout)
+        effective_timeout = self.timeout if timeout is None else require_positive_float(timeout, "timeout")
         session = _AshSession(transport)
         try:
             await session.reset(timeout=effective_timeout)
@@ -496,7 +492,7 @@ class EzspProbe:
         raw = bytes(memoryview(eui64).cast("B"))
         if len(raw) != 8:
             raise ValueError(f"eui64 must be exactly 8 bytes, got {len(raw)}")
-        effective_timeout = self.timeout if timeout is None else _validate_timeout(timeout)
+        effective_timeout = self.timeout if timeout is None else require_positive_float(timeout, "timeout")
 
         try:
             if isinstance(transport, SerialControl) and transport.baudrate != 115200:

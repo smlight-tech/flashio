@@ -32,10 +32,6 @@ def _is_usb_reset_disconnect(err: TransportError | OSError) -> bool:
     return isinstance(target, OSError) and target.errno in _USB_RESET_ERRNOS
 
 
-def _validate_delay(value: float, name: str) -> float:
-    return require_non_negative_float(value, name)
-
-
 async def _set_pins(
     transport: SerialControl,
     *,
@@ -65,9 +61,9 @@ class DtrRtsReset:
     ) -> None:
         self.dtr_active_high = dtr_active_high
         self.inverted = inverted
-        self.reset_delay_s = _validate_delay(reset_delay_s, "reset_delay_s")
-        self.hold_delay_s = _validate_delay(hold_delay_s, "hold_delay_s")
-        self.settle_delay_s = _validate_delay(settle_delay_s, "settle_delay_s")
+        self.reset_delay_s = require_non_negative_float(reset_delay_s, "reset_delay_s")
+        self.hold_delay_s = require_non_negative_float(hold_delay_s, "hold_delay_s")
+        self.settle_delay_s = require_non_negative_float(settle_delay_s, "settle_delay_s")
 
     async def invoke(self, transport: ByteTransport) -> None:
         if not isinstance(transport, SerialControl):
@@ -109,9 +105,9 @@ class Bsl2Reset:
         settle_delay_s: float = 0.1,
     ) -> None:
         self.inverted = inverted
-        self.pre_delay_s = _validate_delay(pre_delay_s, "pre_delay_s")
-        self.hold_delay_s = _validate_delay(hold_delay_s, "hold_delay_s")
-        self.settle_delay_s = _validate_delay(settle_delay_s, "settle_delay_s")
+        self.pre_delay_s = require_non_negative_float(pre_delay_s, "pre_delay_s")
+        self.hold_delay_s = require_non_negative_float(hold_delay_s, "hold_delay_s")
+        self.settle_delay_s = require_non_negative_float(settle_delay_s, "settle_delay_s")
 
     async def invoke(self, transport: ByteTransport) -> None:
         if not isinstance(transport, SerialControl):
@@ -150,9 +146,9 @@ class EspClassicReset:
         hold_delay_s: float = 0.05,
         settle_delay_s: float = 0.05,
     ) -> None:
-        self.reset_delay_s = _validate_delay(reset_delay_s, "reset_delay_s")
-        self.hold_delay_s = _validate_delay(hold_delay_s, "hold_delay_s")
-        self.settle_delay_s = _validate_delay(settle_delay_s, "settle_delay_s")
+        self.reset_delay_s = require_non_negative_float(reset_delay_s, "reset_delay_s")
+        self.hold_delay_s = require_non_negative_float(hold_delay_s, "hold_delay_s")
+        self.settle_delay_s = require_non_negative_float(settle_delay_s, "settle_delay_s")
 
     async def invoke(self, transport: ByteTransport) -> None:
         if not isinstance(transport, SerialControl):
@@ -203,10 +199,10 @@ class EspUsbJtagReset:
         reset_delay_s: float = 0.1,
         settle_delay_s: float = 0.1,
     ) -> None:
-        self.idle_delay_s = _validate_delay(idle_delay_s, "idle_delay_s")
-        self.strap_delay_s = _validate_delay(strap_delay_s, "strap_delay_s")
-        self.reset_delay_s = _validate_delay(reset_delay_s, "reset_delay_s")
-        self.settle_delay_s = _validate_delay(settle_delay_s, "settle_delay_s")
+        self.idle_delay_s = require_non_negative_float(idle_delay_s, "idle_delay_s")
+        self.strap_delay_s = require_non_negative_float(strap_delay_s, "strap_delay_s")
+        self.reset_delay_s = require_non_negative_float(reset_delay_s, "reset_delay_s")
+        self.settle_delay_s = require_non_negative_float(settle_delay_s, "settle_delay_s")
 
     async def enter_bootloader(self, transport: ByteTransport) -> None:
         """Enter ROM download mode via the native ESP USB-Serial/JTAG line sequence."""

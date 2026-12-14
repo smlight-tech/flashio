@@ -23,10 +23,6 @@ _READ_CHUNK_SIZE = 256
 _MAX_TEXT_BUF_BYTES = 8192
 
 
-def _validate_timeout(timeout: float) -> float:
-    return require_positive_float(timeout, "timeout")
-
-
 class GeckoBootloaderProbe:
     """Detect targets already seated at the Silicon Labs Gecko Bootloader ``BL >`` prompt."""
 
@@ -34,7 +30,7 @@ class GeckoBootloaderProbe:
     default_baudrates: tuple[int, ...] = (115200,)
 
     def __init__(self, *, timeout: float = _DEFAULT_TIMEOUT) -> None:
-        self.timeout = _validate_timeout(timeout)
+        self.timeout = require_positive_float(timeout, "timeout")
 
     async def probe(self, transport: ByteTransport) -> AppInfo | None:
         """Send a newline and check for the Gecko Bootloader ``BL >`` prompt."""
