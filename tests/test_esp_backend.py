@@ -341,8 +341,9 @@ class _FakeEspTarget:
                 out.extend(_esp_resp(cmd, stub=self.stub_active))
                 out.extend(slip_encode(first))
             elif cmd == int(EspCommand.RUN_USER_CODE):
+                # Real esp-flasher-stub jumps directly to user code without replying.
                 self.reset_called = True
-                out.extend(_esp_resp(cmd, stub=self.stub_active))
+                self.stub_active = False
 
         return bytes(out) if out else None
 
@@ -880,3 +881,93 @@ async def test_esp_slip_independent_golden_wire_vectors() -> None:
         await backend.write(tx, target, image)
 
     assert step == len(script)
+
+
+async def test_esp_stub_run_user_code_succeeds_without_reply_on_byte_only_transport() -> None:
+    from collections.abc import Buffer
+    from types import TracebackType
+    from typing import Self
+
+    from flashio.transport.base import SerialControl
+
+    class _ByteOnlyTransport:
+        def __init__(self, inner: MemoryTransport) -> None:
+            self._inner = inner
+
+        async def open(self) -> None:
+            await self._inner.open()
+
+        async def close(self, *, clear_lines: bool = True) -> None:
+            await self._inner.close(clear_lines=clear_lines)
+
+        async def read(self, n: int = -1, *, timeout: float | None = None) -> bytes:
+            return await self._inner.read(n, timeout=timeout)
+
+        async def read_exact(self, n: int, *, timeout: float | None = None) -> bytes:
+            return await self._inner.read_exact(n, timeout=timeout)
+
+        async def write(self, data: Buffer) -> None:
+            await self._inner.write(data)
+
+        async def drain(self) -> None:
+            await self._inner.drain()
+
+        async def clear_rx(self) -> None:
+            await self._inner.clear_rx()
+
+        async def __aenter__(self) -> Self:
+            await self.open()
+            return self
+
+        async def __aexit__(
+            self,
+            exc_type: type[BaseException] | None,
+            exc: BaseException | None,
+            tb: TracebackType | None,
+        ) -> None:
+            await self.close()
+
+    sim = _FakeEspTarget(magic=0x00000009)
+    stub = StubImage(text=b"\x00" * 64, text_start=0x40380000, entry=0x40380000)
+    backend = EspBackend(sync_timeout=0.1, command_timeout=0.2, stub=stub)
+    reg = BackendRegistry()
+    reg.register(backend)
+    transport = _ByteOnlyTransport(MemoryTransport(on_write=sim.feed))
+    assert not isinstance(transport, SerialControl)
+
+    img = FirmwareImage.from_bytes(bytes(range(256)) * 4, format=FirmwareFormat.RAW_BIN, base_address=0x10000)
+    async with transport:
+        result = await FlashSession(transport, probes=ProbeRegistry(), backends=reg).flash(
+            img,
+            backend="esp",
+            entry_mode="bootloader_only",
+            force=True,
+        )
+
+    assert result.verified is True
+    assert sim.reset_called is True
+    assert sim.commands_seen[-1] == int(EspCommand.RUN_USER_CODE)
+
+
+async def test_esp_read_flash_id_surfaces_spi1_restore_failure() -> None:
+    sim = _FakeEspTarget(magic=0x00000009)
+    write_reg_count = 0
+    deframer = SlipDeframer()
+
+    def _fail_restore_feed(tx: bytes) -> bytes | None:
+        nonlocal write_reg_count
+        for frame in deframer.feed(tx):
+            if len(frame) > 1 and frame[1] == int(EspCommand.WRITE_REG):
+                write_reg_count += 1
+                if write_reg_count >= 6:
+                    sim.commands_seen.append(int(EspCommand.WRITE_REG))
+                    return _esp_resp(int(EspCommand.WRITE_REG), status=1, error=0x05)
+        return sim.feed(tx)
+
+    backend = EspBackend(sync_timeout=0.1, command_timeout=0.2)
+    async with MemoryTransport(on_write=_fail_restore_feed) as transport:
+        await backend.connect(transport)
+        with pytest.raises(BootloaderEntryError, match="WRITE_REG"):
+            await backend.identify(transport)
+    # 5 RDID setup writes + both USER and USER2 restore writes must have been attempted.
+    assert write_reg_count == 7
