@@ -143,7 +143,7 @@ class _AshSession:
                         raise TransportError("Unexpected EOF while waiting for ASH RSTACK")
                     for frame in self._deframer.feed(chunk):
                         if frame.frame_type == AshFrameType.ERROR:
-                            # UG101 §4.3 / §5.1: an ERROR frame before RSTACK can arrive from
+                            # UG101 §6 / §3.1: an ERROR frame before RSTACK can arrive from
                             # a prior FAILED state; re-issue RST once and keep waiting for RSTACK.
                             last_error = (frame.data[0], frame.data[1])
                             if not retried_after_error:
