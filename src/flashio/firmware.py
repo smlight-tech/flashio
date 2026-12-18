@@ -6,8 +6,9 @@
 from __future__ import annotations
 
 import binascii
+import itertools
 import os
-from collections.abc import Buffer
+from collections.abc import Buffer, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -154,6 +155,60 @@ class FirmwareImage:
     def read_word(self, address: int) -> bytes | None:
         """Read a 4-byte word at target ``address``, or ``None`` if unmapped."""
         return self.read_bytes(address, 4)
+
+    def aligned(self, alignment: int = 4, *, fill: int = 0xFF, max_gap: int = 0) -> FirmwareImage:
+        """Return a :class:`FirmwareImage` with all segments aligned to ``alignment`` bytes."""
+        if isinstance(alignment, bool) or alignment < 1:
+            raise ImageError(f"alignment must be a positive integer, got {alignment!r}")
+        if isinstance(fill, bool) or not 0 <= fill <= 0xFF:
+            raise ImageError(f"fill byte must be in 0..255, got {fill!r}")
+        if isinstance(max_gap, bool) or max_gap < 0:
+            raise ImageError(f"max_gap must be a non-negative integer, got {max_gap!r}")
+        if self.format == FirmwareFormat.ELF:
+            raise ImageError("ELF images require external objcopy/conversion before alignment")
+        if alignment == 1 and max_gap == 0:
+            return self
+        raw_segments = self.segments(max_gap=max_gap, fill=fill)
+        if not raw_segments:
+            return self
+        if max_gap == 0 and all(seg.address % alignment == 0 and seg.size % alignment == 0 for seg in raw_segments):
+            return self
+        aligned_segments = self.segments(max_gap=max_gap, fill=fill, align=alignment)
+        return FirmwareImage.from_segments(aligned_segments, format=self.format)
+
+    @classmethod
+    def from_segments(
+        cls,
+        segments: Sequence[ImageSegment],
+        *,
+        format: FirmwareFormat = FirmwareFormat.IHEX,
+    ) -> FirmwareImage:
+        """Construct a :class:`FirmwareImage` from explicit target-addressable segments."""
+        if format not in (FirmwareFormat.IHEX, FirmwareFormat.RAW_BIN):
+            raise ImageError(f"Cannot construct a {format.value} FirmwareImage from raw segments")
+        non_empty: list[ImageSegment] = []
+        for seg in segments:
+            if not isinstance(seg, ImageSegment):
+                raise ImageError(f"Expected ImageSegment, got {type(seg).__name__}")
+            if seg.data:
+                non_empty.append(seg)
+        non_empty.sort(key=lambda s: s.address)
+        for prev, curr in itertools.pairwise(non_empty):
+            if curr.address < prev.end:
+                raise ImageError(
+                    f"Overlapping firmware segments at 0x{curr.address:08X} (previous ended at 0x{prev.end:08X})"
+                )
+        sh = SparseHex()
+        for seg in non_empty:
+            sh.put_bytes(seg.address, seg.data)
+        if format == FirmwareFormat.RAW_BIN and len(non_empty) == 1:
+            return cls(
+                raw=non_empty[0].data,
+                format=format,
+                base_address=non_empty[0].address,
+                sparse=sh,
+            )
+        return cls(raw=b"", format=format, sparse=sh)
 
     def parse_gbl(self) -> pygbl.FirmwareImage:
         """Parse a Silicon Labs EBL / GBLv3 / GBLv4 container via ``pygbl``."""

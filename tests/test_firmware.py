@@ -108,3 +108,44 @@ def test_firmware_image_segments_word_alignment_padding_and_same_word_merge() ->
     # Raw binary with unaligned length also pads cleanly to 4-byte boundary.
     raw_img = FirmwareImage.from_bytes(b"\xde\xad\xbe", format=FirmwareFormat.RAW_BIN, base_address=0x1001)
     assert raw_img.segments(align=4, fill=0xFF) == (ImageSegment(0x1000, b"\xff\xde\xad\xbe"),)
+
+
+def test_firmware_image_from_segments_and_aligned() -> None:
+    seg1 = ImageSegment(0x0001, b"\xaa\xbb")
+    seg2 = ImageSegment(0x0010, b"\x11\x22\x33\x44")
+    img = FirmwareImage.from_segments([seg1, seg2])
+
+    assert img.format == FirmwareFormat.IHEX
+    assert img.size == 6
+    assert img.segments() == (seg1, seg2)
+    assert img.read_bytes(0x0001, 2) == b"\xaa\xbb"
+    assert img.read_bytes(0x0010, 4) == b"\x11\x22\x33\x44"
+
+    aligned_img = img.aligned(4)
+    assert aligned_img is not img
+    assert aligned_img.segments() == (
+        ImageSegment(0x0000, b"\xff\xaa\xbb\xff"),
+        ImageSegment(0x0010, b"\x11\x22\x33\x44"),
+    )
+    assert aligned_img.aligned(4) is aligned_img
+
+    with pytest.raises(ImageError, match="Cannot construct a elf FirmwareImage"):
+        FirmwareImage.from_segments([seg2], format=FirmwareFormat.ELF)
+    with pytest.raises(ImageError, match="Cannot construct a gbl3 FirmwareImage"):
+        FirmwareImage.from_segments([seg2], format=FirmwareFormat.GBL3)
+    with pytest.raises(ImageError, match="Overlapping firmware segments"):
+        FirmwareImage.from_segments([ImageSegment(0x1000, b"\xaa\xbb\xcc\xdd"), ImageSegment(0x1002, b"\x11\x22")])
+    with pytest.raises(ImageError, match="alignment"):
+        img.aligned(0)
+
+    # Single-segment RAW_BIN preserves raw bytes and base_address across aligned().
+    raw_img = FirmwareImage.from_bytes(b"\xde\xad\xbe", format=FirmwareFormat.RAW_BIN, base_address=0x1001)
+    aligned_raw = raw_img.aligned(4)
+    assert aligned_raw.format == FirmwareFormat.RAW_BIN
+    assert aligned_raw.base_address == 0x1000
+    assert aligned_raw.raw == b"\xff\xde\xad\xbe"
+
+    # ELF images must reject aligned(1) just like aligned(4).
+    elf_img = FirmwareImage.from_bytes(b"\x7fELF" + b"\x00" * 60)
+    with pytest.raises(ImageError, match="ELF"):
+        elf_img.aligned(1)
