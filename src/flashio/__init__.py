@@ -14,7 +14,7 @@ from wirespec.runtime import RuntimeCap, RuntimeHeader, RuntimeMode, ZsCapsInfo
 from wirespec.sbl_f2 import CpuId
 from wirespec.slzb import SlzbOsApiVersion
 
-from . import backends, errors, events, firmware, probes, profiles, reset, runtime, session, sync, transport
+from . import backends, dispatch, errors, events, firmware, probes, profiles, reset, runtime, session, sync, transport
 from .backends import (
     BACKEND_ENTRY_POINT_GROUP,
     DEFAULT_COALESCE_GAP,
@@ -27,6 +27,22 @@ from .backends import (
     StubImage,
     WriteProgressCallback,
     default_esp_stub,
+)
+from .dispatch import (
+    AutoProbeResult,
+    BackendEntry,
+    BackendFactory,
+    ProbeFactory,
+    auto_probe,
+    create_backend,
+    create_session,
+    default_probes_for_backend,
+    get_backend_entry,
+    list_backends,
+    list_probes,
+    open_session,
+    register_backend,
+    register_probe,
 )
 from .errors import (
     BootloaderEntryError,
@@ -132,6 +148,9 @@ __all__ = [
     "SMHUB_USER_PROFILE",
     "AppInfo",
     "AppProbe",
+    "AutoProbeResult",
+    "BackendEntry",
+    "BackendFactory",
     "BackendRegistry",
     "BoardProfile",
     "BootloaderBackend",
@@ -172,6 +191,7 @@ __all__ = [
     "MtCap",
     "NoopReset",
     "ProbeError",
+    "ProbeFactory",
     "ProbeRegistry",
     "ProbeResult",
     "ProfileRegistry",
@@ -211,9 +231,14 @@ __all__ = [
     "ZnpProbeResult",
     "ZsCapsInfo",
     "__version__",
+    "auto_probe",
     "backends",
+    "create_backend",
+    "create_session",
     "default_esp_stub",
+    "default_probes_for_backend",
     "detect_crash_loop",
+    "dispatch",
     "errors",
     "esp_reset_for_port",
     "events",
@@ -223,10 +248,16 @@ __all__ = [
     "find_gpiochip_for_serial_port",
     "firmware",
     "flash_sync",
+    "get_backend_entry",
     "high_resolution_timer",
+    "list_backends",
+    "list_probes",
     "make_active_low_boot_pattern",
+    "open_session",
     "probes",
     "profiles",
+    "register_backend",
+    "register_probe",
     "reset",
     "runtime",
     "session",

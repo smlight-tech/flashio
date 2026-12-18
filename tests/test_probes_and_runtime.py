@@ -105,6 +105,7 @@ class _MockDevice:
         interleave_spinel_async: bool = False,
         fail_mt_select: bool = False,
         fail_spinel_select: bool = False,
+        spinel_caps_status: SpinelStatus | None = None,
     ) -> None:
         self.active = active
         self.pending = RuntimeMode.NONE
@@ -114,6 +115,7 @@ class _MockDevice:
         self._interleave_spinel_async = interleave_spinel_async
         self._fail_mt_select = fail_mt_select
         self._fail_spinel_select = fail_spinel_select
+        self._spinel_caps_status = spinel_caps_status
         self._mt_deframer = MtDeframer(host_side=False)
         self._hdlc_deframer = HdlcDeframer()
 
@@ -185,13 +187,16 @@ class _MockDevice:
                     )
                 )
             elif frame.prop == int(SpinelProperty.VENDOR_RUNTIME_CAPS):
-                out.extend(
-                    _spinel_prop_is(
-                        SpinelProperty.VENDOR_RUNTIME_CAPS,
-                        bytes((int(self.compiled),)),
-                        tid=frame.tid,
+                if self._spinel_caps_status is not None:
+                    out.extend(_spinel_last_status(self._spinel_caps_status, tid=frame.tid))
+                else:
+                    out.extend(
+                        _spinel_prop_is(
+                            SpinelProperty.VENDOR_RUNTIME_CAPS,
+                            bytes((int(self.compiled),)),
+                            tid=frame.tid,
+                        )
                     )
-                )
             elif frame.prop == int(SpinelProperty.VENDOR_RUNTIME_SELECT):
                 out.extend(
                     _spinel_prop_is(
@@ -593,3 +598,333 @@ async def test_mt_and_spinel_golden_rx_vectors() -> None:
         ]
         assert sp_res.protocol_version == (4, 3)
         assert sp_res.ncp_version == "OPENTHREAD/1.4"
+
+
+async def test_zerostack_spinel_prop_not_found_on_caps_maps_to_none_only() -> None:
+    from flashio import auto_probe
+
+    # ZeroStack 1.0.3/1.0.4 OT-RCP returns PROP_NOT_FOUND (13) for VENDOR_RUNTIME_CAPS
+    # while still answering VENDOR_RUNTIME_SELECT.
+    dev_not_found = _MockDevice(
+        active=RuntimeMode.OT_RCP,
+        compiled=RuntimeCap.NONE,
+        epoch=3,
+        spinel_caps_status=SpinelStatus.PROP_NOT_FOUND,
+    )
+    async with MemoryTransport(baudrate=460800, on_write=dev_not_found.feed) as transport:
+        info = await ZeroStackProbe(timeout=0.05).query_spinel(transport)
+        assert info.wire_protocol == "spinel"
+        assert info.header.active == RuntimeMode.OT_RCP
+        assert info.header.epoch == 3
+        assert info.compiled_runtimes == RuntimeCap.NONE
+
+        hit = await auto_probe(transport, bauds=(460800,), passive_timeout_s=0.0, probe_timeout_s=0.05)
+        assert hit is not None
+        assert hit.probe == "zerostack"
+        assert hit.backend is None
+        assert hit.info.metadata["wire_protocol"] == "spinel"
+        assert hit.info.metadata["active_runtime"] == "OT_RCP"
+        assert hit.info.metadata["compiled_runtimes"] == "0"
+
+    # Non-PROP_NOT_FOUND Spinel errors on VENDOR_RUNTIME_CAPS must still propagate as ProbeError.
+    dev_err = _MockDevice(
+        active=RuntimeMode.OT_RCP,
+        spinel_caps_status=SpinelStatus.INTERNAL_ERROR,
+    )
+    async with MemoryTransport(baudrate=460800, on_write=dev_err.feed) as transport:
+        with pytest.raises(ProbeError, match="INTERNAL_ERROR"):
+            await ZeroStackProbe(timeout=0.05).query_spinel(transport)
+
+
+async def test_zerostack_zr_mode_0x0001_detection_switch_and_non_zs_fallthrough() -> None:
+    from flashio import auto_probe
+
+    # 1. ZeroStack ZR mode: SYS_PING returns 0x0001 (MT_CAP_SYS only, no MT_CAP_ZS),
+    #    SYS_ZS_CAPS is not implemented, and SYS_RUNTIME_SELECT answers with ZR and switches back to ZNP.
+    zr_active = RuntimeMode.ZR
+    zr_epoch = 3
+    zr_saw_zs_caps = False
+    zr_deframer = MtDeframer(host_side=False)
+
+    def _zr_feed(tx: bytes) -> bytes:
+        nonlocal zr_active, zr_epoch, zr_saw_zs_caps
+        out = bytearray()
+        for frame in zr_deframer.feed(tx):
+            if frame.cmd0 == mt_cmd0(MtType.SREQ, MtSubsystem.SYS):
+                if frame.cmd1 == int(MtSysCommand.PING):
+                    caps = 0x0001 if zr_active == RuntimeMode.ZR else 0x2459
+                    out.extend(_mt_sys_srsp(MtSysCommand.PING, struct.pack("<H", caps)))
+                elif frame.cmd1 == int(MtSysCommand.ZS_CAPS):
+                    zr_saw_zs_caps = True
+                    if zr_active != RuntimeMode.ZR:
+                        out.extend(_mt_sys_srsp(MtSysCommand.ZS_CAPS, _mt_zs_caps_payload(RuntimeCap.NONE)))
+                elif frame.cmd1 == int(MtSysCommand.RUNTIME_SELECT):
+                    if not frame.payload:
+                        out.extend(
+                            _mt_sys_srsp(
+                                MtSysCommand.RUNTIME_SELECT,
+                                _mt_runtime_select_payload(zr_active, zr_active, zr_epoch),
+                            )
+                        )
+                    else:
+                        target = RuntimeMode(frame.payload[0])
+                        out.extend(
+                            _mt_sys_srsp(
+                                MtSysCommand.RUNTIME_SELECT,
+                                _mt_runtime_select_payload(zr_active, target, zr_epoch),
+                            )
+                        )
+                        if frame.payload[1]:
+                            zr_active = target
+                            zr_epoch += 1
+        return bytes(out)
+
+    async with MemoryTransport(baudrate=460800, on_write=_zr_feed) as transport:
+        hit_zr = await auto_probe(transport, bauds=(460800,), passive_timeout_s=0.0, probe_timeout_s=0.05)
+        assert hit_zr is not None
+        assert hit_zr.probe == "zerostack"
+        assert hit_zr.backend is None
+        assert hit_zr.info.metadata["wire_protocol"] == "mt"
+        assert hit_zr.info.metadata["active_runtime"] == "ZR"
+        assert hit_zr.info.metadata["compiled_runtimes"] == "0"
+        assert zr_saw_zs_caps is False
+
+        # RuntimeSession can switch cleanly out of ZR back to ZNP.
+        sw = await RuntimeSession(transport, timeout=0.05).select_runtime(RuntimeMode.ZNP, reset=True)
+        assert sw.previous.header.active == RuntimeMode.ZR
+        assert sw.previous.compiled_runtimes == RuntimeCap.NONE
+        assert sw.previous.zs_caps is None
+        assert sw.target_mode == RuntimeMode.ZNP
+        assert zr_active == RuntimeMode.ZNP
+
+    # 2. Non-ZeroStack 0x0001 target returning MT RPC error on SYS_RUNTIME_SELECT falls through to znp.
+    stock_deframer = MtDeframer(host_side=False)
+
+    def _stock_0001_feed(tx: bytes) -> bytes:
+        out = bytearray()
+        for frame in stock_deframer.feed(tx):
+            if frame.cmd0 == mt_cmd0(MtType.SREQ, MtSubsystem.SYS):
+                if frame.cmd1 == int(MtSysCommand.PING):
+                    out.extend(_mt_sys_srsp(MtSysCommand.PING, struct.pack("<H", 0x0001)))
+                elif frame.cmd1 == int(MtSysCommand.RUNTIME_SELECT):
+                    out.extend(_mt_rpc_error(MtRpcErrorCode.COMMAND_ID, frame.cmd0, frame.cmd1))
+        return bytes(out)
+
+    async with MemoryTransport(baudrate=460800, on_write=_stock_0001_feed) as transport:
+        with pytest.raises(ProbeError, match="MT RPC error"):
+            await ZeroStackProbe(timeout=0.05).query(transport)
+
+        hit_znp = await auto_probe(transport, bauds=(460800,), passive_timeout_s=0.0, probe_timeout_s=0.05)
+        assert hit_znp is not None
+        assert hit_znp.probe == "znp"
+        assert hit_znp.backend == "sbl"
+        assert hit_znp.info.metadata["capabilities"] == "0x0001"
+        assert hit_znp.info.metadata["supports_zs_caps"] == "false"
+
+
+async def test_sys_model_name_znp_zerostack_and_rpc_error_handling() -> None:
+    from wirespec.mt import encode_sys_model_name
+
+    from flashio import auto_probe
+
+    # Golden wire frame: SOF=FE LEN=00 CMD0=21 CMD1=2F FCS=21^2F=0E.
+    assert encode_sys_model_name() == bytes.fromhex("fe00212f0e")
+
+    # 1. ZeroStack ZNP answering SYS_MODEL_NAME -> populates target_hint and metadata["model"].
+    zs_deframer = MtDeframer(host_side=False)
+
+    def _zs_with_model(tx: bytes) -> bytes:
+        out = bytearray()
+        for frame in zs_deframer.feed(tx):
+            if frame.cmd0 == mt_cmd0(MtType.SREQ, MtSubsystem.SYS):
+                if frame.cmd1 == int(MtSysCommand.PING):
+                    out.extend(_mt_sys_srsp(MtSysCommand.PING, struct.pack("<H", 0x2459)))
+                elif frame.cmd1 == int(MtSysCommand.ZS_CAPS):
+                    out.extend(_mt_sys_srsp(MtSysCommand.ZS_CAPS, _mt_zs_caps_payload(RuntimeCap.ZNP)))
+                elif frame.cmd1 == int(MtSysCommand.RUNTIME_SELECT):
+                    out.extend(
+                        _mt_sys_srsp(
+                            MtSysCommand.RUNTIME_SELECT,
+                            _mt_runtime_select_payload(RuntimeMode.ZNP, RuntimeMode.ZNP, 2),
+                        )
+                    )
+                elif frame.cmd1 == int(MtSysCommand.MODEL_NAME):
+                    out.extend(_mt_sys_srsp(MtSysCommand.MODEL_NAME, b"SMLIGHT SLZB-07Mg24"))
+        return bytes(out)
+
+    async with MemoryTransport(baudrate=460800, on_write=_zs_with_model) as transport:
+        rt_info = await ZeroStackProbe(timeout=0.05).query(transport)
+        assert rt_info.model_name == "SMLIGHT SLZB-07Mg24"
+
+        hit_zs = await auto_probe(transport, bauds=(460800,), passive_timeout_s=0.0, probe_timeout_s=0.05)
+        assert hit_zs is not None
+        assert hit_zs.probe == "zerostack"
+        assert hit_zs.info.target_hint == "SMLIGHT SLZB-07Mg24"
+        assert hit_zs.info.metadata["model"] == "SMLIGHT SLZB-07Mg24"
+
+    # 2. Stock ZNP answering SYS_MODEL_NAME (SMLIGHT Z-Stack) vs ERR_COMMAND_ID (plain TI Z-Stack).
+    znp_deframer = MtDeframer(host_side=False)
+    model_reply: bytes | MtRpcErrorCode = b"SMLIGHT SLZB-06P7U"
+
+    def _znp_feed(tx: bytes) -> bytes:
+        out = bytearray()
+        for frame in znp_deframer.feed(tx):
+            if frame.cmd0 == mt_cmd0(MtType.SREQ, MtSubsystem.SYS):
+                if frame.cmd1 == int(MtSysCommand.PING):
+                    out.extend(_mt_sys_srsp(MtSysCommand.PING, struct.pack("<H", 0x0019)))
+                elif frame.cmd1 == int(MtSysCommand.MODEL_NAME):
+                    if isinstance(model_reply, bytes):
+                        out.extend(_mt_sys_srsp(MtSysCommand.MODEL_NAME, model_reply))
+                    else:
+                        out.extend(_mt_rpc_error(model_reply, frame.cmd0, frame.cmd1))
+        return bytes(out)
+
+    async with MemoryTransport(baudrate=115200, on_write=_znp_feed) as transport:
+        hit_znp = await auto_probe(
+            transport,
+            probes=("znp",),
+            bauds=(115200,),
+            passive_timeout_s=0.0,
+            probe_timeout_s=0.05,
+        )
+        assert hit_znp is not None
+        assert hit_znp.probe == "znp"
+        assert hit_znp.info.target_hint == "SMLIGHT SLZB-06P7U"
+        assert hit_znp.info.metadata["model"] == "SMLIGHT SLZB-06P7U"
+
+        # ERR_COMMAND_ID (0x02) -> cleanly returns None without failing ZnpProbe.
+        model_reply = MtRpcErrorCode.COMMAND_ID
+        hit_plain = await auto_probe(
+            transport, probes=("znp",), bauds=(115200,), passive_timeout_s=0.0, probe_timeout_s=0.05
+        )
+        assert hit_plain is not None
+        assert hit_plain.probe == "znp"
+        assert hit_plain.info.target_hint is None
+        assert "model" not in hit_plain.info.metadata
+
+        # Non-COMMAND_ID RPC error (e.g. NOMEM) must still propagate from query_model_name().
+        model_reply = MtRpcErrorCode.NOMEM
+        with pytest.raises(ProbeError, match="MT RPC error 0x06"):
+            await ZnpProbe(timeout=0.05).query_model_name(transport)
+
+
+@pytest.mark.parametrize(
+    "bad_reply",
+    [
+        pytest.param(MtRpcErrorCode.PARAMETER, id="rpc-err-0x03"),
+        pytest.param(b"\xff\xfe", id="invalid-utf8"),
+    ],
+)
+async def test_bad_model_name_reply_does_not_abort_znp_or_zerostack_probe(
+    bad_reply: bytes | MtRpcErrorCode,
+) -> None:
+    from flashio import auto_probe
+
+    # 1. ZnpProbe keeps the SYS_PING match with model=None.
+    znp_deframer = MtDeframer(host_side=False)
+
+    def _znp_bad_model(tx: bytes) -> bytes:
+        out = bytearray()
+        for frame in znp_deframer.feed(tx):
+            if frame.cmd0 == mt_cmd0(MtType.SREQ, MtSubsystem.SYS):
+                if frame.cmd1 == int(MtSysCommand.PING):
+                    out.extend(_mt_sys_srsp(MtSysCommand.PING, struct.pack("<H", 0x0019)))
+                elif frame.cmd1 == int(MtSysCommand.MODEL_NAME):
+                    if isinstance(bad_reply, bytes):
+                        out.extend(_mt_sys_srsp(MtSysCommand.MODEL_NAME, bad_reply))
+                    else:
+                        out.extend(_mt_rpc_error(bad_reply, frame.cmd0, frame.cmd1))
+        return bytes(out)
+
+    async with MemoryTransport(baudrate=115200, on_write=_znp_bad_model) as transport:
+        hit_znp = await auto_probe(
+            transport,
+            probes=("znp",),
+            bauds=(115200,),
+            passive_timeout_s=0.0,
+            probe_timeout_s=0.05,
+        )
+    assert hit_znp is not None
+    assert hit_znp.probe == "znp"
+    assert hit_znp.info.target_hint is None
+    assert "model" not in hit_znp.info.metadata
+
+    # 2. ZeroStackProbe keeps the MT match with model=None.
+    zs_deframer = MtDeframer(host_side=False)
+
+    def _zs_bad_model(tx: bytes) -> bytes:
+        out = bytearray()
+        for frame in zs_deframer.feed(tx):
+            if frame.cmd0 == mt_cmd0(MtType.SREQ, MtSubsystem.SYS):
+                if frame.cmd1 == int(MtSysCommand.PING):
+                    out.extend(_mt_sys_srsp(MtSysCommand.PING, struct.pack("<H", 0x2459)))
+                elif frame.cmd1 == int(MtSysCommand.ZS_CAPS):
+                    out.extend(_mt_sys_srsp(MtSysCommand.ZS_CAPS, _mt_zs_caps_payload(RuntimeCap.ZNP)))
+                elif frame.cmd1 == int(MtSysCommand.RUNTIME_SELECT):
+                    out.extend(
+                        _mt_sys_srsp(
+                            MtSysCommand.RUNTIME_SELECT,
+                            _mt_runtime_select_payload(RuntimeMode.ZNP, RuntimeMode.ZNP, 1),
+                        )
+                    )
+                elif frame.cmd1 == int(MtSysCommand.MODEL_NAME):
+                    if isinstance(bad_reply, bytes):
+                        out.extend(_mt_sys_srsp(MtSysCommand.MODEL_NAME, bad_reply))
+                    else:
+                        out.extend(_mt_rpc_error(bad_reply, frame.cmd0, frame.cmd1))
+        return bytes(out)
+
+    async with MemoryTransport(baudrate=460800, on_write=_zs_bad_model) as transport:
+        hit_zs = await auto_probe(transport, bauds=(460800,), passive_timeout_s=0.0, probe_timeout_s=0.05)
+    assert hit_zs is not None
+    assert hit_zs.probe == "zerostack"
+    assert hit_zs.info.target_hint is None
+    assert "model" not in hit_zs.info.metadata
+
+
+async def test_znp_query_model_name_timeout_returns_none_and_probe_succeeds() -> None:
+    deframer = MtDeframer(host_side=False)
+
+    def _ping_only(tx: bytes) -> bytes:
+        out = bytearray()
+        for frame in deframer.feed(tx):
+            if frame.cmd0 == mt_cmd0(MtType.SREQ, MtSubsystem.SYS) and frame.cmd1 == int(MtSysCommand.PING):
+                out.extend(_mt_sys_srsp(MtSysCommand.PING, struct.pack("<H", 0x0019)))
+        return bytes(out)
+
+    async with MemoryTransport(baudrate=115200, on_write=_ping_only) as transport:
+        probe = ZnpProbe(timeout=0.03)
+        assert await probe.query_model_name(transport) is None
+        info = await probe.probe(transport)
+    assert info is not None
+    assert info.protocol == "znp"
+    assert info.target_hint is None
+    assert "model" not in info.metadata
+
+
+async def test_stock_ot_rcp_prop_not_found_falls_through_to_spinel_in_auto_probe() -> None:
+    from flashio import auto_probe
+
+    def _stock_ot_rcp(tx: bytes) -> bytes:
+        hdlc = HdlcDeframer()
+        out = bytearray()
+        for payload in hdlc.feed(tx):
+            frame = decode_spinel_frame(payload)
+            if frame.command == SpinelCommand.PROP_VALUE_GET:
+                if frame.prop == int(SpinelProperty.PROTOCOL_VERSION):
+                    out.extend(
+                        _spinel_prop_is(
+                            SpinelProperty.PROTOCOL_VERSION,
+                            encode_spinel_uint(4) + encode_spinel_uint(3),
+                            tid=frame.tid,
+                        )
+                    )
+                else:
+                    out.extend(_spinel_last_status(SpinelStatus.PROP_NOT_FOUND, tid=frame.tid))
+        return bytes(out)
+
+    async with MemoryTransport(baudrate=460800, on_write=_stock_ot_rcp) as transport:
+        hit = await auto_probe(transport, bauds=(460800,), passive_timeout_s=0.0, probe_timeout_s=0.05)
+    assert hit is not None
+    assert hit.probe == "spinel"
+    assert hit.info.protocol == "spinel"
