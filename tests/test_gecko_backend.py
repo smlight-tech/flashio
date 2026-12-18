@@ -26,6 +26,7 @@ from wirespec.xmodem import (
 )
 
 from flashio import (
+    GECKO_CRASH_MARKER,
     BackendRegistry,
     BootloaderBackend,
     BootloaderEntryError,
@@ -37,6 +38,7 @@ from flashio import (
     ProgressEvent,
     Stage,
     TargetInfo,
+    detect_crash_loop,
 )
 from flashio.backends.gecko import GeckoBackend
 from flashio.probes import GeckoBootloaderProbe
@@ -781,3 +783,57 @@ async def test_gecko_write_cancellation_mid_transfer_closes_transport() -> None:
 
     assert blocks_seen == 3
     assert transport.closed is True
+
+
+async def test_detect_crash_loop_matches_repeated_asserts() -> None:
+    assert GECKO_CRASH_MARKER == b"[ASSERT:"
+    async with MemoryTransport() as tx:
+        tx.feed_rx(b"booting...\r\n[ASS")
+        tx.feed_rx(b"ERT:rail_util.c:42]\r\nreboot\r\n[ASSERT:rail_util.c:42]\r\n")
+        found = await detect_crash_loop(tx, timeout_s=0.5)
+    assert found == "[ASSERT:rail_util.c:42]"
+
+
+async def test_detect_crash_loop_clean_none_on_silence_single_or_eof() -> None:
+    async with MemoryTransport() as tx:
+        assert await detect_crash_loop(tx, timeout_s=0.05) is None
+
+    async with MemoryTransport() as tx:
+        tx.feed_rx(b"[ASSERT:once.c:1]\r\n")
+        assert await detect_crash_loop(tx, timeout_s=0.05) is None
+
+    async with MemoryTransport() as tx:
+        tx.feed_eof()
+        assert await detect_crash_loop(tx, timeout_s=0.2) is None
+
+
+async def test_detect_crash_loop_survives_large_log_gap_and_chunked_single_match() -> None:
+    # 1. >8 KB of boot noise between assertions must not evict the first occurrence.
+    async with MemoryTransport() as tx:
+        tx.feed_rx(b"[ASSERT:a.c:1]\r\n" + b"X" * 9000 + b"[ASSERT:a.c:1]\r\n")
+        found = await detect_crash_loop(tx, timeout_s=0.2)
+    assert found == "[ASSERT:a.c:1]"
+
+    # 2. min_occurrences=1 with a line split across chunks waits for line termination.
+    loop = asyncio.get_running_loop()
+    async with MemoryTransport() as tx:
+        tx.feed_rx(b"[ASSERT:rail_")
+        loop.call_later(0.02, tx.feed_rx, b"util.c:42]\r\n")
+        found_single = await detect_crash_loop(tx, timeout_s=0.5, min_occurrences=1)
+    assert found_single == "[ASSERT:rail_util.c:42]"
+
+    # 3. OSError during read wraps as TransportError; invalid args fail fast.
+    class _ErrTransport(MemoryTransport):
+        async def read(self, n: int = -1, *, timeout: float | None = None) -> bytes:
+            _ = (n, timeout)
+            raise OSError("serial gone")
+
+    from flashio.errors import TransportError
+
+    async with _ErrTransport() as err_tx:
+        with pytest.raises(TransportError, match="Gecko crash loop"):
+            await detect_crash_loop(err_tx, timeout_s=0.1)
+
+    async with MemoryTransport() as tx:
+        with pytest.raises(ValueError, match="marker"):
+            await detect_crash_loop(tx, marker=b"")

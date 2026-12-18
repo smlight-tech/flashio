@@ -41,6 +41,7 @@ from .errors import (
 from .events import AppInfo, FlashResult, ProbeResult, ProgressCallback, ProgressEvent, Stage, TargetInfo
 from .firmware import FirmwareImage, ImageSegment
 from .probes import (
+    GECKO_CRASH_MARKER,
     PROBE_ENTRY_POINT_GROUP,
     AppProbe,
     EzspProbe,
@@ -53,6 +54,7 @@ from .probes import (
     ZeroStackRuntimeInfo,
     ZnpProbe,
     ZnpProbeResult,
+    detect_crash_loop,
     write_eui64,
 )
 from .profiles import (
@@ -114,6 +116,7 @@ __version__ = version("flashio")
 __all__ = [
     "BACKEND_ENTRY_POINT_GROUP",
     "DEFAULT_COALESCE_GAP",
+    "GECKO_CRASH_MARKER",
     "PROBE_ENTRY_POINT_GROUP",
     "PROFILE_ENTRY_POINT_GROUP",
     "SLZB07_GPIO_PATTERN",
@@ -203,6 +206,7 @@ __all__ = [
     "__version__",
     "backends",
     "default_esp_stub",
+    "detect_crash_loop",
     "errors",
     "events",
     "find_gpio_line_by_name",
