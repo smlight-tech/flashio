@@ -5,8 +5,16 @@
 
 from __future__ import annotations
 
-from .base import CallbackReset, NoopReset, ResetStrategy
-from .dtr_rts import Bsl2Reset, DtrRtsReset, EspClassicReset, EspUsbJtagReset
+from .base import CallbackReset, FallbackReset, NoopReset, ResetStrategy
+from .dtr_rts import (
+    ESP_USB_JTAG_VID_PID,
+    Bsl2Reset,
+    DtrRtsReset,
+    EspAutoReset,
+    EspClassicReset,
+    EspUsbJtagReset,
+    esp_reset_for_port,
+)
 from .gpio import (
     SLZB07_GPIO_PATTERN,
     SLZB07_RESET_PATTERN,
@@ -25,14 +33,17 @@ from .gpio import (
 from .slzb_os import SlzbOsReset
 
 __all__ = [
+    "ESP_USB_JTAG_VID_PID",
     "SLZB07_GPIO_PATTERN",
     "SLZB07_RESET_PATTERN",
     "Bsl2Reset",
     "CallbackReset",
     "Cp210xReset",
     "DtrRtsReset",
+    "EspAutoReset",
     "EspClassicReset",
     "EspUsbJtagReset",
+    "FallbackReset",
     "GpioPattern",
     "GpioStep",
     "GpiodMultiChipReset",
@@ -41,6 +52,7 @@ __all__ = [
     "NoopReset",
     "ResetStrategy",
     "SlzbOsReset",
+    "esp_reset_for_port",
     "find_gpio_line_by_name",
     "find_gpio_lines_by_name",
     "find_gpiochip_by_label",

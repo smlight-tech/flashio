@@ -31,7 +31,7 @@ def flash_sync(
     image: FirmwareImage | str | os.PathLike[str],
     *,
     backend: str,
-    reset: ResetStrategy | None = None,
+    reset: ResetStrategy | Sequence[ResetStrategy] | None = None,
     probes: ProbeRegistry | None = None,
     backends: BackendRegistry | None = None,
     profiles: ProfileRegistry | None = None,

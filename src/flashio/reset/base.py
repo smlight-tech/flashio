@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Protocol, runtime_checkable
 
 from flashio.errors import BootloaderEntryError
@@ -13,6 +13,7 @@ from flashio.transport.base import ByteTransport
 
 __all__ = [
     "CallbackReset",
+    "FallbackReset",
     "NoopReset",
     "ResetStrategy",
 ]
@@ -61,3 +62,33 @@ class CallbackReset:
             raise
         except Exception as err:
             raise BootloaderEntryError(f"Reset hook {self.name!r} failed: {err}") from err
+
+
+class FallbackReset:
+    """Try an ordered sequence of :class:`ResetStrategy` instances until one succeeds.
+
+    When passed to :class:`~flashio.session.FlashSession`, each strategy is retried
+    together with bootloader ``connect()`` on :class:`~flashio.errors.BootloaderEntryError`.
+    """
+
+    def __init__(
+        self,
+        strategies: Sequence[ResetStrategy],
+        *,
+        name: str = "fallback",
+    ) -> None:
+        if not strategies:
+            raise ValueError("FallbackReset requires at least one ResetStrategy")
+        self.name = name
+        self.strategies: tuple[ResetStrategy, ...] = tuple(strategies)
+
+    async def invoke(self, transport: ByteTransport) -> None:
+        last_error: BootloaderEntryError | None = None
+        for strategy in self.strategies:
+            try:
+                await strategy.invoke(transport)
+                return
+            except BootloaderEntryError as err:
+                last_error = err
+        assert last_error is not None
+        raise last_error
