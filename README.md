@@ -22,7 +22,7 @@ Optional extras:
 
 | Backend | Silicon / Target | Image Formats | Notes |
 |---|---|---|---|
-| `sbl` | TI SimpleLink F2 (`CC13x0/26x0`, `CC13x2/26x2`, `CC13x4/26x4`) | Intel HEX, raw binary | ROM SBL, CCFG validation, CRC32 verify, `erase="full" \| "image"` |
+| `sbl` | TI SimpleLink F2 (`CC13x2/26x2`, `CC13x4/26x4`) | Intel HEX, raw binary | ROM SBL, CCFG validation, CRC32 verify, `erase="full" \| "image"` |
 | `gecko` | Silicon Labs EFR32 Series 2 / 3 | GBLv3 | Gecko Bootloader XMODEM-CRC (paired with EZSP/Spinel probes for software entry) |
 | `esp` | Espressif ESP32 / ESP32-S3 | Raw binary | ROM/stub loader, `FLASH_DEFL`, MD5 verify |
 
@@ -87,13 +87,37 @@ For synchronous callers (CLIs, test harnesses, or scripts without an active even
 from flashio import FirmwareImage, SlzbOsReset, flash_sync
 
 result = flash_sync(
-    "socket://192.168.1.50:6638",
+    "socket://192.0.2.50:6638",
     FirmwareImage.from_file("ncp.gbl"),
     backend="gecko",
     profile="EFR32MG24_1024K",
-    reset=SlzbOsReset("192.168.1.50"),
+    reset=SlzbOsReset("192.0.2.50"),
 )
 print(f"Flashed {result.bytes_written} bytes via Gecko {result.target.bootloader_version}")
+```
+
+### 3. Non-Destructive Auto-Probe & Auto-Wired Session
+
+Use `auto_probe()` to identify running firmware without hardware resets or bootloader entry (non-resetting probes run before `ezsp` at each baud; `ezsp` performs a clean ASH software reset when reached), and `open_session()` to wire the backend and its default probes automatically:
+
+```python
+import asyncio
+from flashio import FirmwareImage, auto_probe, open_session
+
+
+async def main() -> None:
+    hit = await auto_probe("/dev/ttyUSB0")
+    if hit is not None:
+        print(f"Detected {hit.probe} ({hit.backend}) at {hit.baudrate} baud: {hit.info}")
+
+    image = FirmwareImage.from_file("ncp.gbl")
+    session = open_session("/dev/ttyUSB0", backend="gecko")
+    async with session.transport:
+        result = await session.flash(image, backend="gecko")
+        print(f"Flashed {result.bytes_written} bytes to {result.target.chip_name}")
+
+
+asyncio.run(main())
 ```
 
 ## Extending `flashio`
