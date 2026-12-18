@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import os
 
+from flashio.errors import TransportError
+
 from .base import ByteTransport, RxBuffer, SerialControl, Transport
 from .memory import MemoryTransport
-from .serial import SerialTransport
+from .serial import SerialTransport, high_resolution_timer
 from .tap import SerialWireTapTransport, WireTapTransport, wire_tap
 from .tcp import TcpTransport
 from .webserial import SerialWebSerialTransport, WebSerialTransport
@@ -26,6 +28,7 @@ __all__ = [
     "Transport",
     "WebSerialTransport",
     "WireTapTransport",
+    "high_resolution_timer",
     "transport_from_url",
     "wire_tap",
 ]
@@ -52,6 +55,8 @@ def transport_from_url(
     raw = os.fspath(url)
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError("url must be a non-empty string or path")
+    if raw != raw.strip():
+        raise TransportError(f"Transport URL must not contain leading or trailing whitespace: {raw!r}")
     if raw.lower().startswith(("socket://", "tcp://")):
         return TcpTransport.from_uri(
             raw,

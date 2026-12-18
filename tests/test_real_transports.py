@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
 import os
 import socket
 import sys
+import types
 from typing import Any
 
 import pytest
@@ -22,8 +24,10 @@ from flashio import (
     TcpTransport,
     TransportError,
     WireTapTransport,
+    high_resolution_timer,
 )
 from flashio.transport import SerialWireTapTransport, wire_tap
+from flashio.transport.serial import _SerialRxProtocol
 
 
 def _unused_tcp_port() -> int:
@@ -267,10 +271,10 @@ async def test_serial_transport_baud_lines_initial_state_and_open_error() -> Non
 
     loop = asyncio.get_running_loop()
     with pty_pair() as (_master_fd, slave_path):
-        # Explicit initial_dtr/initial_rts on a PTY hits ENOTTY -> maps to TransportError and closes cleanly.
+        # Deferred open sets DTR/RTS before open(), which succeeds on a PTY without leaking tasks.
         with_lines = SerialTransport(slave_path, baudrate=115200, initial_dtr=False, initial_rts=False)
-        with pytest.raises(TransportError, match="Failed to set serial control lines"):
-            await with_lines.open()
+        await with_lines.open()
+        await with_lines.close(clear_lines=False)
         assert [t for t in asyncio.all_tasks(loop) if t is not asyncio.current_task(loop) and not t.done()] == []
 
         transport = SerialTransport(slave_path, baudrate=115200, initial_dtr=None, initial_rts=None)
@@ -428,3 +432,565 @@ async def test_serial_validation_clear_rx_error_flush_and_chained_connection_err
     with pytest.raises(TransportError, match="peer reset") as tcp_wr_exc:
         await tcp.write(b"x")
     assert tcp_wr_exc.value.__cause__ is tcp_err
+
+
+def test_high_resolution_timer_win32_calls_winmm(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, int]] = []
+
+    class _FakeWinmm:
+        def timeBeginPeriod(self, period: int) -> int:
+            calls.append(("begin", period))
+            return 0
+
+        def timeEndPeriod(self, period: int) -> int:
+            calls.append(("end", period))
+            return 0
+
+    fake_windll = types.SimpleNamespace(winmm=_FakeWinmm())
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(ctypes, "windll", fake_windll, raising=False)
+
+    with high_resolution_timer(1):
+        assert calls == [("begin", 1)]
+    assert calls == [("begin", 1), ("end", 1)]
+
+    calls.clear()
+    with pytest.raises(RuntimeError), high_resolution_timer(2):
+        raise RuntimeError("boom")
+    assert calls == [("begin", 2), ("end", 2)]
+
+
+def test_high_resolution_timer_win32_skips_end_on_nonzero_begin(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, int]] = []
+
+    class _FakeWinmm:
+        def timeBeginPeriod(self, period: int) -> int:
+            calls.append(("begin", period))
+            return 97  # TIMERR_NOCANDO
+
+        def timeEndPeriod(self, period: int) -> int:
+            calls.append(("end", period))
+            return 0
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(ctypes, "windll", types.SimpleNamespace(winmm=_FakeWinmm()), raising=False)
+
+    with high_resolution_timer(1):
+        pass
+    assert calls == [("begin", 1)]
+
+
+def test_high_resolution_timer_noop_on_linux(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    with high_resolution_timer(1):
+        pass
+    with pytest.raises(ValueError, match="period_ms"), high_resolution_timer(0):
+        pass
+
+
+async def test_serial_transport_release_pulse_when_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[tuple[str, Any]] = []
+
+    class _FakeSerialDev:
+        @property
+        def dtr(self) -> bool:
+            return False
+
+        @dtr.setter
+        def dtr(self, val: bool) -> None:
+            events.append(("dtr", val))
+
+        @property
+        def rts(self) -> bool:
+            return False
+
+        @rts.setter
+        def rts(self, val: bool) -> None:
+            events.append(("rts", val))
+
+    class _FakeAsyncTransport:
+        serial = _FakeSerialDev()
+
+        def is_closing(self) -> bool:
+            return False
+
+    async def _fake_sleep(delay: float) -> None:
+        events.append(("sleep", delay))
+
+    monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
+    tx = SerialTransport("/dev/ttyFake")
+    tx._transport = _FakeAsyncTransport()
+    tx._protocol = _SerialRxProtocol(tx._rx)
+
+    await tx.release_pulse(0.05)
+    assert events == [
+        ("dtr", False),
+        ("rts", False),
+        ("dtr", True),
+        ("sleep", 0.05),
+        ("dtr", False),
+        ("sleep", 0.05),
+        ("rts", True),
+        ("sleep", 0.05),
+        ("rts", False),
+    ]
+
+
+async def test_serial_transport_release_pulse_when_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[tuple[str, Any]] = []
+
+    class _FakePySerial:
+        def __init__(self) -> None:
+            self._port = ""
+
+        @property
+        def port(self) -> str:
+            return self._port
+
+        @port.setter
+        def port(self, value: str) -> None:
+            self._port = value
+            events.append(("port", value))
+
+        @property
+        def dtr(self) -> bool:
+            return False
+
+        @dtr.setter
+        def dtr(self, value: bool) -> None:
+            events.append(("dtr", value))
+
+        @property
+        def rts(self) -> bool:
+            return False
+
+        @rts.setter
+        def rts(self, value: bool) -> None:
+            events.append(("rts", value))
+
+        def open(self) -> None:
+            events.append(("open", self._port))
+
+        def close(self) -> None:
+            events.append(("close", self._port))
+
+    fake_serial_mod = types.SimpleNamespace(Serial=_FakePySerial)
+    monkeypatch.setitem(sys.modules, "serial", fake_serial_mod)
+
+    tx = SerialTransport("COM7")
+    await tx.release_pulse(0.0)
+    assert events == [
+        ("port", "COM7"),
+        ("dtr", False),
+        ("rts", False),
+        ("open", "COM7"),
+        ("dtr", True),
+        ("dtr", False),
+        ("rts", True),
+        ("rts", False),
+        ("close", "COM7"),
+    ]
+
+
+async def test_serial_transport_release_pulse_closed_error_raises_transport_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FailingPySerial:
+        port: str = ""
+        dtr: bool = False
+        rts: bool = False
+
+        def open(self) -> None:
+            raise OSError("access denied")
+
+    monkeypatch.setitem(sys.modules, "serial", types.SimpleNamespace(Serial=_FailingPySerial))
+    tx = SerialTransport("COM9")
+    with pytest.raises(TransportError, match="Serial release pulse failed on COM9"):
+        await tx.release_pulse(0.0)
+
+
+async def test_serial_transport_deferred_open_sets_dtr_rts_before_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, Any]] = []
+
+    class _FakeSerial:
+        def __init__(self) -> None:
+            self._port: str | None = None
+            self._baudrate = 9600
+            self._dtr = True
+            self._rts = True
+            self.rtscts = False
+            self.xonxoff = False
+            self.timeout: float | None = None
+            events.append(("init", None))
+
+        @property
+        def port(self) -> str | None:
+            return self._port
+
+        @port.setter
+        def port(self, value: str | None) -> None:
+            self._port = value
+            events.append(("port", value))
+
+        @property
+        def baudrate(self) -> int:
+            return self._baudrate
+
+        @baudrate.setter
+        def baudrate(self, value: int) -> None:
+            self._baudrate = value
+            events.append(("baudrate", value))
+
+        @property
+        def dtr(self) -> bool:
+            return self._dtr
+
+        @dtr.setter
+        def dtr(self, value: bool) -> None:
+            self._dtr = value
+            events.append(("dtr", value))
+
+        @property
+        def rts(self) -> bool:
+            return self._rts
+
+        @rts.setter
+        def rts(self, value: bool) -> None:
+            self._rts = value
+            events.append(("rts", value))
+
+        def open(self) -> None:
+            events.append(("open", self._port))
+
+        def close(self) -> None:
+            events.append(("close", self._port))
+
+    class _FakeAsyncTransport:
+        def __init__(self, serial_dev: _FakeSerial, protocol: asyncio.Protocol) -> None:
+            self.serial = serial_dev
+            self._protocol = protocol
+            self._closing = False
+
+        def is_closing(self) -> bool:
+            return self._closing
+
+        def close(self) -> None:
+            self._closing = True
+            self.serial.close()
+            self._protocol.connection_lost(None)
+
+        def abort(self) -> None:
+            self.close()
+
+    async def _fake_connection_for_serial(
+        loop: asyncio.AbstractEventLoop,
+        protocol_factory: Any,
+        serial_instance: _FakeSerial,
+    ) -> tuple[_FakeAsyncTransport, asyncio.Protocol]:
+        del loop
+        proto: asyncio.Protocol = protocol_factory()
+        return _FakeAsyncTransport(serial_instance, proto), proto
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setitem(sys.modules, "serial", types.SimpleNamespace(Serial=_FakeSerial))
+    monkeypatch.setitem(
+        sys.modules,
+        "serial_asyncio_fast",
+        types.SimpleNamespace(connection_for_serial=_fake_connection_for_serial),
+    )
+
+    tx = SerialTransport("COM12", baudrate=460800, initial_dtr=False, initial_rts=False)
+    await tx.open()
+    await tx.close(clear_lines=False)
+
+    assert events == [
+        ("init", None),
+        ("port", r"\\.\COM12"),
+        ("baudrate", 460800),
+        ("dtr", False),
+        ("rts", False),
+        ("open", r"\\.\COM12"),
+        ("close", r"\\.\COM12"),
+    ]
+
+
+async def test_serial_transport_permission_denied_and_hot_unplug(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _DeniedSerial:
+        port: str | None = None
+        baudrate: int = 115200
+        rtscts: bool = False
+        xonxoff: bool = False
+        timeout: float | None = None
+        dtr: bool = False
+        rts: bool = False
+
+        def open(self) -> None:
+            raise PermissionError(13, "Access is denied")
+
+    monkeypatch.setitem(sys.modules, "serial", types.SimpleNamespace(Serial=_DeniedSerial))
+    monkeypatch.setitem(
+        sys.modules,
+        "serial_asyncio_fast",
+        types.SimpleNamespace(connection_for_serial=lambda *_a, **_kw: None),
+    )
+
+    tx = SerialTransport("COM5", initial_dtr=False, initial_rts=False)
+    with pytest.raises(TransportError, match="Failed to open serial port COM5"):
+        await tx.open()
+
+    # Hot-unplug mid-I/O wakes read() with EOF and raises TransportError on read_exact()/write().
+    from flashio.transport.serial import _SerialRxProtocol
+
+    unplug_tx = SerialTransport("COM5")
+    proto = _SerialRxProtocol(unplug_tx._rx)
+    unplug_tx._transport = types.SimpleNamespace(is_closing=lambda: False)
+    unplug_tx._protocol = proto
+    proto.connection_lost(OSError("ClearCommError failed (device disconnected)"))
+    assert await unplug_tx.read(16, timeout=0.1) == b""
+    with pytest.raises(TransportError, match="ClearCommError failed"):
+        await unplug_tx.read_exact(16, timeout=0.1)
+    with pytest.raises(TransportError, match="ClearCommError failed"):
+        await unplug_tx.write(b"x")
+
+
+async def test_tcp_transport_nodelay_retry_and_clean_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sock_opts: list[tuple[int, int, int]] = []
+    shutdown_calls: list[int] = []
+    closed_flag = False
+    attempts = 0
+
+    class _FakeSock:
+        def setsockopt(self, level: int, optname: int, value: int) -> None:
+            sock_opts.append((level, optname, value))
+
+        def shutdown(self, how: int) -> None:
+            shutdown_calls.append(how)
+
+    class _FakeTransport:
+        def __init__(self, protocol: asyncio.Protocol) -> None:
+            self._sock = _FakeSock()
+            self._protocol = protocol
+            self._closing = False
+
+        def get_extra_info(self, name: str, default: Any = None) -> Any:
+            return self._sock if name == "socket" else default
+
+        def is_closing(self) -> bool:
+            return self._closing
+
+        def close(self) -> None:
+            nonlocal closed_flag
+            self._closing = True
+            closed_flag = True
+            self._protocol.connection_lost(None)
+
+        def abort(self) -> None:
+            self.close()
+
+    loop = asyncio.get_running_loop()
+
+    async def _flaky_create_connection(
+        protocol_factory: Any,
+        host: str,
+        port: int,
+    ) -> tuple[Any, asyncio.Protocol]:
+        nonlocal attempts
+        del host, port
+        attempts += 1
+        if attempts < 3:
+            raise ConnectionRefusedError("W5500 bridge busy")
+        proto: asyncio.Protocol = protocol_factory()
+        return _FakeTransport(proto), proto
+
+    monkeypatch.setattr(loop, "create_connection", _flaky_create_connection)
+
+    tcp = TcpTransport("127.0.0.1", 6638, connect_retries=3, retry_delay=0.005)
+    await tcp.open()
+    assert attempts == 3
+    assert (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1) in sock_opts
+    assert (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1) in sock_opts
+
+    await tcp.close()
+    assert shutdown_calls == [socket.SHUT_RDWR]
+    assert closed_flag is True
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX ioctl line-ordering test requires POSIX")
+async def test_serial_transport_posix_open_deasserts_rts_before_dtr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if sys.platform != "win32":
+        import fcntl as real_fcntl
+        import termios
+
+        import serial.serialposix as sp
+
+        state = {"dtr": True, "rts": True}  # Kernel raises both on tty open()
+        transitions: list[tuple[bool, bool]] = []
+
+        class _FcntlProxy:
+            def __getattr__(self, name: str) -> Any:
+                return getattr(real_fcntl, name)
+
+            def ioctl(self, fd: int, req: int, arg: Any = 0, *rest: Any) -> Any:
+                if req in (termios.TIOCMBIS, termios.TIOCMBIC):
+                    bits = int.from_bytes(arg, "little") if isinstance(arg, (bytes, bytearray)) else int(arg)
+                    val = req == termios.TIOCMBIS
+                    if bits & termios.TIOCM_DTR:
+                        state["dtr"] = val
+                    if bits & termios.TIOCM_RTS:
+                        state["rts"] = val
+                    transitions.append((state["dtr"], state["rts"]))
+                    return arg
+                return real_fcntl.ioctl(fd, req, arg, *rest)
+
+        monkeypatch.setattr(sp, "fcntl", _FcntlProxy())
+
+        with pty_pair() as (_master_fd, slave_path):
+            tx = SerialTransport(slave_path, baudrate=115200, initial_dtr=False, initial_rts=False)
+            await tx.open()
+            await tx.close(clear_lines=False)
+
+        assert (False, True) not in transitions
+        assert (True, False) in transitions
+        assert transitions[-1] == (False, False)
+
+
+async def test_serial_transport_close_clears_dtr_after_rts_eio_and_surfaces_error() -> None:
+    import errno
+
+    class _EioRtsDev:
+        def __init__(self) -> None:
+            self.dtr = True
+
+        @property
+        def rts(self) -> bool:
+            return True
+
+        @rts.setter
+        def rts(self, _value: bool) -> None:
+            raise OSError(errno.EIO, "Input/output error")
+
+    class _FakeAsyncTransport:
+        def __init__(self, proto: _SerialRxProtocol) -> None:
+            self.serial = _EioRtsDev()
+            self._proto = proto
+            self.closed = False
+
+        def is_closing(self) -> bool:
+            return self.closed
+
+        def close(self) -> None:
+            self.closed = True
+            self._proto.connection_lost(None)
+
+    tx = SerialTransport("/dev/ttyFAKE")
+    proto = _SerialRxProtocol(tx._rx)
+    fake_transport = _FakeAsyncTransport(proto)
+    tx._protocol = proto
+    tx._transport = fake_transport
+
+    with pytest.raises(TransportError, match="Failed to clear serial control lines"):
+        await tx.close(clear_lines=True)
+
+    assert fake_transport.serial.dtr is False
+    assert fake_transport.closed is True
+
+
+@pytest.mark.parametrize("bad_url", [" socket://127.0.0.1:6638", "tcp://127.0.0.1:6638 ", " /dev/ttyUSB0"])
+def test_transport_url_leading_whitespace_raises_transport_error(bad_url: str) -> None:
+    from flashio.transport import transport_from_url
+
+    with pytest.raises(TransportError, match="whitespace"):
+        transport_from_url(bad_url)
+
+    with pytest.raises(TransportError, match="whitespace"):
+        SerialTransport(bad_url)
+
+
+def test_tcp_from_uri_rejects_control_whitespace() -> None:
+    with pytest.raises(ValueError, match="whitespace"):
+        TcpTransport.from_uri("\tsocket://127.0.0.1:6638\n")
+
+
+async def test_tcp_open_retries_with_zero_retry_delay(monkeypatch: pytest.MonkeyPatch) -> None:
+    loop = asyncio.get_running_loop()
+    attempts = 0
+
+    class _FakeSock:
+        def setsockopt(self, *_args: object) -> None:
+            return None
+
+    class _FakeTcpTransport:
+        def __init__(self, proto: Any) -> None:
+            self._proto = proto
+
+        def is_closing(self) -> bool:
+            return False
+
+        def get_extra_info(self, name: str) -> Any:
+            return _FakeSock() if name == "socket" else None
+
+        def close(self) -> None:
+            self._proto.connection_lost(None)
+
+    async def _flaky_connect(protocol_factory: Any, host: str, port: int) -> tuple[Any, Any]:
+        nonlocal attempts
+        _ = (host, port)
+        attempts += 1
+        if attempts < 3:
+            raise ConnectionRefusedError("refused")
+        proto = protocol_factory()
+        return _FakeTcpTransport(proto), proto
+
+    monkeypatch.setattr(loop, "create_connection", _flaky_connect)
+    tx = TcpTransport("127.0.0.1", 6638, connect_retries=3, retry_delay=0.0, connect_timeout=1.0)
+    await tx.open()
+    assert attempts == 3
+    await tx.close()
+
+
+async def test_serial_open_closes_instance_on_cancellation(monkeypatch: pytest.MonkeyPatch) -> None:
+    closed = False
+
+    class _FakeSerial:
+        def close(self) -> None:
+            nonlocal closed
+            closed = True
+
+    async def _cancel_attach(*_args: object, **_kwargs: object) -> Any:
+        raise asyncio.CancelledError
+
+    fake_saf = types.SimpleNamespace(connection_for_serial=_cancel_attach)
+    monkeypatch.setitem(sys.modules, "serial_asyncio_fast", fake_saf)
+
+    tx = SerialTransport("/dev/ttyFAKE")
+    monkeypatch.setattr(tx, "_open_serial_instance", _FakeSerial)
+
+    with pytest.raises(asyncio.CancelledError):
+        await tx.open()
+    assert closed is True
+
+
+async def test_serial_aexit_preserves_primary_exception_on_close_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    tx = SerialTransport("/dev/ttyFAKE")
+
+    async def _noop_open() -> None:
+        return None
+
+    async def _failing_close(*, clear_lines: bool = True) -> None:
+        _ = clear_lines
+        raise TransportError("Failed to clear serial control lines")
+
+    monkeypatch.setattr(tx, "open", _noop_open)
+    monkeypatch.setattr(tx, "close", _failing_close)
+
+    with pytest.raises(RuntimeError, match="primary failure"):
+        async with tx:
+            raise RuntimeError("primary failure")

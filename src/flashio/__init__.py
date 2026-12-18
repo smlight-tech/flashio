@@ -102,6 +102,7 @@ from .transport import (
     Transport,
     WebSerialTransport,
     WireTapTransport,
+    high_resolution_timer,
     transport_from_url,
     wire_tap,
 )
@@ -210,6 +211,7 @@ __all__ = [
     "find_gpiochip_for_serial_port",
     "firmware",
     "flash_sync",
+    "high_resolution_timer",
     "make_active_low_boot_pattern",
     "probes",
     "profiles",
