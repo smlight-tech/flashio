@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import binascii
 import logging
 from collections.abc import Buffer
 
@@ -28,15 +29,11 @@ from wirespec.sbl_f2 import (
     CC2674P10,
     CPU_SCB_CPUID_ADDR,
     FCFG1_ICEPICK_DEVICE_ID_OFFSET,
-    FCFG1_MAC_15_4_0_OFFSET,
     FCFG1_MISC_CONF_1_OFFSET,
     FCFG1_USER_ID_OFFSET,
-    FLASH_SIZE_OFFSET,
     IEEE_ERASED,
     LEGACY_CC13X0_WAFER_ID,
     LEGACY_CC26X0_WAFER_ID,
-    LEGACY_IEEE_SECONDARY_OFFSET,
-    LEGACY_PAGE_SIZE,
     SBL_COMMANDS_WITH_DATA,
     SBL_CRC32_MIN_BYTES,
     SBL_CRC32_SHORT_SENTINEL,
@@ -74,10 +71,11 @@ from flashio.errors import (
     FlashWriteError,
     ImageValidationError,
     TransportError,
+    UnsupportedTargetError,
     VerificationError,
 )
 from flashio.events import TargetInfo
-from flashio.firmware import FirmwareImage
+from flashio.firmware import FirmwareImage, ImageSegment
 from flashio.transport.base import ByteTransport
 
 __all__ = [
@@ -105,6 +103,7 @@ class SblBackend:
         coalesce_gap: int = DEFAULT_COALESCE_GAP,
         expected_bl_pin: int | None = None,
         expected_bl_level: int | None = None,
+        preserve_secondary_ieee: bool = False,
     ) -> None:
         self._sync_timeout = require_positive_float(sync_timeout, "sync_timeout")
         self._ack_timeout = require_positive_float(ack_timeout, "ack_timeout")
@@ -115,8 +114,11 @@ class SblBackend:
             raise ValueError(f"expected_bl_pin must be an integer or None, got {expected_bl_pin!r}")
         if isinstance(expected_bl_level, bool):
             raise ValueError(f"expected_bl_level must be an integer or None, got {expected_bl_level!r}")
+        if not isinstance(preserve_secondary_ieee, bool):
+            raise ValueError(f"preserve_secondary_ieee must be a bool, got {preserve_secondary_ieee!r}")
         self._expected_bl_pin = expected_bl_pin
         self._expected_bl_level = expected_bl_level
+        self._preserve_secondary_ieee = preserve_secondary_ieee
 
     @staticmethod
     def decode_target_cpuid(raw: Buffer | int) -> CpuId:
@@ -287,7 +289,14 @@ class SblBackend:
             )
         return data
 
-    async def read_memory(self, transport: ByteTransport, address: int, size: int) -> bytes:
+    async def read_memory(
+        self,
+        transport: ByteTransport,
+        address: int,
+        size: int,
+        *,
+        on_progress: WriteProgressCallback | None = None,
+    ) -> bytes:
         """Read an arbitrary byte range using aligned 32-bit word transfers with 8-bit head/tail."""
         if isinstance(address, bool) or address < 0:
             raise ValueError(f"address must be non-negative, got {address!r}")
@@ -299,6 +308,8 @@ class SblBackend:
         out = bytearray()
         cur = address
         remaining = size
+        if on_progress is not None:
+            on_progress(0, size)
 
         head_misaligned = cur % 4
         if head_misaligned:
@@ -306,6 +317,8 @@ class SblBackend:
             out.extend(await self.read_memory_8bit(transport, cur, head_len))
             cur += head_len
             remaining -= head_len
+            if on_progress is not None:
+                on_progress(len(out), size)
 
         total_words = remaining // 4
         while total_words > 0:
@@ -315,9 +328,13 @@ class SblBackend:
             cur += byte_len
             remaining -= byte_len
             total_words -= words
+            if on_progress is not None:
+                on_progress(len(out), size)
 
         if remaining > 0:
             out.extend(await self.read_memory_8bit(transport, cur, remaining))
+            if on_progress is not None:
+                on_progress(len(out), size)
 
         return bytes(out)
 
@@ -461,11 +478,16 @@ class SblBackend:
         if cpuid.partno == ARM_CPUID_PARTNO_CM33:
             probe_base = CC2674P10
             detected_m33 = True
-        elif cpuid.partno in (ARM_CPUID_PARTNO_CM4, ARM_CPUID_PARTNO_CM3):
+        elif cpuid.partno == ARM_CPUID_PARTNO_CM4:
             probe_base = CC2652P7
             detected_m33 = False
+        elif cpuid.partno == ARM_CPUID_PARTNO_CM3:
+            raise UnsupportedTargetError(
+                f"Unsupported legacy TI Cortex-M3 target (CPU_SCB:CPUID partno 0x{cpuid.partno:03X}); "
+                "minimum supported TI SBL baseline is CC13x2/CC26x2"
+            )
         else:
-            raise BootloaderEntryError(f"Unsupported CPU_SCB:CPUID partno 0x{cpuid.partno:03X}")
+            raise UnsupportedTargetError(f"Unsupported CPU_SCB:CPUID partno 0x{cpuid.partno:03X}")
 
         fcfg1_base = probe_base.fcfg1_base
         icepick_raw = await self.read_memory_words(
@@ -484,32 +506,26 @@ class SblBackend:
         user_id = decode_user_id(user_id_raw)
         wafer_id = icepick.wafer_id
 
-        spec: TiChipSpec | None
         if wafer_id in (LEGACY_CC26X0_WAFER_ID, LEGACY_CC13X0_WAFER_ID):
-            if detected_m33:
-                raise BootloaderEntryError(
-                    f"CPUID/wafer_id mismatch: legacy wafer_id 0x{wafer_id:04X} requires m33=False"
-                )
-            spec = None
-            chip_base_name = "CC26x0" if wafer_id == LEGACY_CC26X0_WAFER_ID else "CC13x0"
-            page_size = LEGACY_PAGE_SIZE
-            flash_size_addr = probe_base.flash_regs_base + FLASH_SIZE_OFFSET
-            primary_ieee_addr = fcfg1_base + FCFG1_MAC_15_4_0_OFFSET
-            secondary_ieee_addr = probe_base.ccfg_base + probe_base.ccfg_offset + LEGACY_IEEE_SECONDARY_OFFSET
-        else:
-            spec = resolve_chip_spec(wafer_id, cc13=user_id.cc13)
-            if spec is None:
-                raise BootloaderEntryError(f"Unknown TI wafer_id 0x{wafer_id:04X}")
-            if spec.m33 != detected_m33:
-                raise BootloaderEntryError(
-                    f"CPUID/wafer_id mismatch: CPUID detected m33={detected_m33}, "
-                    f"but {spec.name} (0x{wafer_id:04X}) requires m33={spec.m33}"
-                )
-            chip_base_name = spec.name
-            page_size = spec.page_size
-            flash_size_addr = spec.flash_size_reg_addr
-            primary_ieee_addr = spec.primary_ieee_addr
-            secondary_ieee_addr = spec.ieee_mac_mmio_addr
+            legacy_name = "CC26x0" if wafer_id == LEGACY_CC26X0_WAFER_ID else "CC13x0"
+            raise UnsupportedTargetError(
+                f"Unsupported legacy TI target {legacy_name} (wafer_id=0x{wafer_id:04X}); "
+                "minimum supported TI SBL baseline is CC13x2/CC26x2"
+            )
+
+        spec = resolve_chip_spec(wafer_id, cc13=user_id.cc13)
+        if spec is None:
+            raise UnsupportedTargetError(f"Unsupported or unrecognized TI wafer_id 0x{wafer_id:04X}")
+        if spec.m33 != detected_m33:
+            raise BootloaderEntryError(
+                f"CPUID/wafer_id mismatch: CPUID detected m33={detected_m33}, "
+                f"but {spec.name} (0x{wafer_id:04X}) requires m33={spec.m33}"
+            )
+        chip_base_name = spec.name
+        page_size = spec.page_size
+        flash_size_addr = spec.flash_size_reg_addr
+        primary_ieee_addr = spec.primary_ieee_addr
+        secondary_ieee_addr = spec.ieee_mac_mmio_addr
 
         misc_conf_raw = await self.read_memory_words(
             transport, fcfg1_base + FCFG1_MISC_CONF_1_OFFSET, 1, error_cls=BootloaderEntryError
@@ -574,14 +590,10 @@ class SblBackend:
         segments = image.segments(max_gap=self._coalesce_gap, fill=0xFF)
 
         if target.profile is None:
-            if target.flash_size > 0:
-                for seg in segments:
-                    if seg.end > target.flash_size:
-                        raise ImageValidationError(
-                            f"Segment 0x{seg.address:08X}..0x{seg.end:08X} exceeds "
-                            f"{target.chip_name} flash size (0x{target.flash_size:08X})"
-                        )
-            return
+            raise UnsupportedTargetError(
+                f"SblBackend requires a supported CC13x2/CC26x2 or CC13x4/CC26x4 TiChipSpec profile "
+                f"(target {target.chip_name!r} has profile=None)"
+            )
 
         for seg in segments:
             if not contains_range(target.profile, seg.address, seg.size):
@@ -589,7 +601,12 @@ class SblBackend:
                     f"Segment 0x{seg.address:08X}..0x{seg.end:08X} exceeds {target.profile.name} memory regions"
                 )
 
-        if force or not isinstance(target.profile, TiChipSpec):
+        if not isinstance(target.profile, TiChipSpec):
+            raise UnsupportedTargetError(
+                f"SblBackend requires a TiChipSpec profile for CCFG validation, got {type(target.profile).__name__}"
+            )
+
+        if force:
             return
 
         spec = target.profile
@@ -652,7 +669,11 @@ class SblBackend:
         segments = image.segments(max_gap=self._coalesce_gap, fill=0xFF)
         if not segments:
             raise ImageValidationError("Firmware image is empty")
-        page_size = target.profile.page_size if isinstance(target.profile, TiChipSpec) else LEGACY_PAGE_SIZE
+        if not isinstance(target.profile, TiChipSpec):
+            raise UnsupportedTargetError(
+                f"SblBackend image erase requires a TiChipSpec profile (target={target.chip_name!r})"
+            )
+        page_size = target.profile.page_size
         sectors: set[int] = set()
         for seg in segments:
             first_sector = (seg.address // page_size) * page_size
@@ -671,6 +692,37 @@ class SblBackend:
         for sector_addr in sorted_sectors:
             await self.sector_erase(transport, sector_addr)
 
+    def _preserved_secondary_ieee(self, target: TargetInfo) -> tuple[int, bytes] | None:
+        """Return ``(flash_addr, encoded_le8)`` when secondary IEEE preservation applies."""
+        if not self._preserve_secondary_ieee:
+            return None
+        secondary = target.secondary_ieee
+        if secondary is None or secondary == IEEE_ERASED:
+            return None
+        if not isinstance(target.profile, TiChipSpec):
+            return None
+        return (target.profile.ieee_mac_flash_addr, encode_secondary_ieee(secondary))
+
+    @staticmethod
+    def _patch_secondary_ieee_segment(
+        seg: ImageSegment,
+        preserved: tuple[int, bytes] | None,
+    ) -> tuple[bytes, int]:
+        """Overlay *preserved* secondary IEEE bytes onto *seg* and return ``(data, overlap_len)``."""
+        if preserved is None:
+            return seg.data, 0
+        ieee_addr, ieee_bytes = preserved
+        overlap_start = max(seg.address, ieee_addr)
+        overlap_end = min(seg.end, ieee_addr + len(ieee_bytes))
+        if overlap_start >= overlap_end:
+            return seg.data, 0
+        patched = bytearray(seg.data)
+        dst_off = overlap_start - seg.address
+        src_off = overlap_start - ieee_addr
+        overlap_len = overlap_end - overlap_start
+        patched[dst_off : dst_off + overlap_len] = ieee_bytes[src_off : src_off + overlap_len]
+        return bytes(patched), overlap_len
+
     async def write(
         self,
         transport: ByteTransport,
@@ -680,11 +732,11 @@ class SblBackend:
         on_progress: WriteProgressCallback | None = None,
     ) -> None:
         """Program all coalesced segments into target flash."""
-        del target
         segments = image.segments(max_gap=self._coalesce_gap, fill=0xFF)
         if not segments:
             raise ImageValidationError("Firmware image is empty")
 
+        preserved = self._preserved_secondary_ieee(target)
         total_bytes = sum(seg.size for seg in segments)
         last_reported = -1
 
@@ -697,38 +749,64 @@ class SblBackend:
         _report(0, total_bytes)
 
         written_offset = 0
+        ieee_covered_bytes = 0
         for seg in segments:
+            seg_data, overlap_len = self._patch_secondary_ieee_segment(seg, preserved)
+            ieee_covered_bytes += overlap_len
             await self.write_memory(
                 transport,
                 seg.address,
-                seg.data,
+                seg_data,
                 on_progress=_report if on_progress is not None else None,
                 progress_offset=written_offset,
                 progress_total=total_bytes,
             )
             written_offset += seg.size
 
+        if preserved is not None:
+            ieee_addr, expected_ieee = preserved
+            assert target.secondary_ieee is not None
+            if ieee_covered_bytes < len(expected_ieee):
+                current_ieee = await self.read_memory(transport, ieee_addr, len(expected_ieee))
+                if current_ieee != expected_ieee:
+                    _LOGGER.debug(
+                        "Restoring secondary IEEE address 0x%016X to 0x%08X",
+                        target.secondary_ieee,
+                        ieee_addr,
+                    )
+                    await self.write_secondary_ieee(transport, target, target.secondary_ieee)
+            actual_ieee = await self.read_memory(transport, ieee_addr, len(expected_ieee))
+            if actual_ieee != expected_ieee:
+                raise VerificationError(
+                    f"Secondary IEEE read-back mismatch at 0x{ieee_addr:08X}: "
+                    f"expected {expected_ieee.hex()}, got {actual_ieee.hex()}"
+                )
+
         _report(total_bytes, total_bytes)
 
     async def verify(self, transport: ByteTransport, target: TargetInfo, image: FirmwareImage) -> None:
         """Verify each coalesced segment via ``COMMAND_CRC32`` with short-segment read-back fallback."""
-        del target
         segments = image.segments(max_gap=self._coalesce_gap, fill=0xFF)
         if not segments:
             raise ImageValidationError("Firmware image is empty")
 
+        preserved = self._preserved_secondary_ieee(target)
+
         for idx, seg in enumerate(segments):
+            expected_data, _ = self._patch_secondary_ieee_segment(seg, preserved)
+            expected_crc = binascii.crc32(expected_data) & 0xFFFFFFFF if expected_data is not seg.data else seg.crc32
+
             target_crc = await self.crc32(transport, seg.address, seg.size)
-            if target_crc == seg.crc32:
+            if target_crc == expected_crc:
                 continue
             if seg.size < SBL_CRC32_MIN_BYTES and target_crc == SBL_CRC32_SHORT_SENTINEL:
                 actual = await self.read_memory(transport, seg.address, seg.size)
-                if actual == seg.data:
+                if actual == expected_data:
                     continue
                 raise VerificationError(f"Read-back verification failed for segment {idx} at 0x{seg.address:08X}")
             raise VerificationError(
                 f"CRC32 mismatch for segment {idx} at 0x{seg.address:08X}: "
-                f"local=0x{seg.crc32:08X}, target=0x{target_crc:08X}"
+                f"local=0x{expected_crc:08X}, target=0x{target_crc:08X}"
             )
 
     async def reset(self, transport: ByteTransport, target: TargetInfo) -> None:

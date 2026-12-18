@@ -52,6 +52,7 @@ from .errors import (
     ImageValidationError,
     ProbeError,
     TransportError,
+    UnsupportedTargetError,
     VerificationError,
 )
 from .events import AppInfo, FlashResult, ProbeResult, ProgressCallback, ProgressEvent, Stage, TargetInfo
@@ -221,6 +222,7 @@ __all__ = [
     "TcpTransport",
     "Transport",
     "TransportError",
+    "UnsupportedTargetError",
     "VerificationError",
     "WebSerialTransport",
     "WireTapTransport",
