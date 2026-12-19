@@ -813,3 +813,76 @@ async def test_probe_sweep_isolates_probe_timeout_and_enforces_deadline() -> Non
         matched = await probe_with_sweep(transport, slow_probes, timeout=0.05)
         assert matched is None
         assert transport.baudrate == 57600
+
+
+@pytest.mark.parametrize("fallback_kind", ["no_probe_match", "transport_error"])
+async def test_flash_session_auto_mode_preserves_hw_reset_error_as_cause(fallback_kind: str) -> None:
+    from flashio import TransportError
+
+    async def _failing_hw_reset(_transport: ByteTransport) -> None:
+        raise BootloaderEntryError("HTTP 401 authentication failed")
+
+    class _TransportFailingProbe:
+        name = "failing_probe"
+        default_baudrates = (115200,)
+
+        async def probe(self, transport: ByteTransport) -> AppInfo | None:
+            del transport
+            raise TransportError("TCP socket reset during fallback probe")
+
+        async def enter_bootloader(self, transport: ByteTransport) -> int | None:
+            del transport
+            return None
+
+    image = FirmwareImage.from_bytes(b"\x01\x02\x03\x04")
+    backends = BackendRegistry()
+    backends.register(_DummyBackend())
+    probes = ProbeRegistry()
+    if fallback_kind == "transport_error":
+        probes.register(_TransportFailingProbe())
+
+    async with MemoryTransport() as transport:
+        session = FlashSession(
+            transport,
+            reset=CallbackReset(_failing_hw_reset),
+            probes=probes,
+            backends=backends,
+        )
+        with pytest.raises(BootloaderEntryError, match="HTTP 401 authentication failed") as exc_info:
+            await session.flash(image, backend="dummy", entry_mode="auto")
+
+    cause = exc_info.value.__cause__
+    assert isinstance(cause, BootloaderEntryError)
+    assert "HTTP 401 authentication failed" in str(cause)
+
+
+async def test_flash_session_multi_strategy_connect_fallback() -> None:
+    """When first reset strategy's connect() fails with BootloaderEntryError, try next strategy."""
+    calls: list[str] = []
+
+    async def _first_reset(_t: ByteTransport) -> None:
+        calls.append("reset1")
+
+    async def _second_reset(_t: ByteTransport) -> None:
+        calls.append("reset2")
+
+    def _sync_on_second(tx: bytes) -> bytes | None:
+        if tx == b"SYNC":
+            return b"OK" if "reset2" in calls else b"NO"
+        return None
+
+    backends = BackendRegistry()
+    backends.register(_DummyBackend())
+    image = FirmwareImage.from_bytes(b"\x01\x02\x03\x04")
+
+    async with MemoryTransport(on_write=_sync_on_second) as transport:
+        session = FlashSession(
+            transport,
+            reset=(CallbackReset(_first_reset), CallbackReset(_second_reset)),
+            probes=ProbeRegistry(),
+            backends=backends,
+        )
+        res = await session.flash(image, backend="dummy", entry_mode="hardware_only")
+
+    assert calls == ["reset1", "reset2"]
+    assert res.verified is True

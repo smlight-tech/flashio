@@ -14,7 +14,7 @@ from wirespec.runtime import RuntimeCap, RuntimeHeader, RuntimeMode, ZsCapsInfo
 from wirespec.sbl_f2 import CpuId
 from wirespec.slzb import SlzbOsApiVersion
 
-from . import backends, errors, events, firmware, probes, profiles, reset, runtime, session, sync, transport
+from . import backends, dispatch, errors, events, firmware, probes, profiles, reset, runtime, session, sync, transport
 from .backends import (
     BACKEND_ENTRY_POINT_GROUP,
     DEFAULT_COALESCE_GAP,
@@ -28,6 +28,22 @@ from .backends import (
     WriteProgressCallback,
     default_esp_stub,
 )
+from .dispatch import (
+    AutoProbeResult,
+    BackendEntry,
+    BackendFactory,
+    ProbeFactory,
+    auto_probe,
+    create_backend,
+    create_session,
+    default_probes_for_backend,
+    get_backend_entry,
+    list_backends,
+    list_probes,
+    open_session,
+    register_backend,
+    register_probe,
+)
 from .errors import (
     BootloaderEntryError,
     FlasherError,
@@ -36,11 +52,13 @@ from .errors import (
     ImageValidationError,
     ProbeError,
     TransportError,
+    UnsupportedTargetError,
     VerificationError,
 )
 from .events import AppInfo, FlashResult, ProbeResult, ProgressCallback, ProgressEvent, Stage, TargetInfo
 from .firmware import FirmwareImage, ImageSegment
 from .probes import (
+    GECKO_CRASH_MARKER,
     PROBE_ENTRY_POINT_GROUP,
     AppProbe,
     EzspProbe,
@@ -53,6 +71,7 @@ from .probes import (
     ZeroStackRuntimeInfo,
     ZnpProbe,
     ZnpProbeResult,
+    detect_crash_loop,
     write_eui64,
 )
 from .profiles import (
@@ -65,14 +84,17 @@ from .profiles import (
     ProfileRegistry,
 )
 from .reset import (
+    ESP_USB_JTAG_VID_PID,
     SLZB07_GPIO_PATTERN,
     SLZB07_RESET_PATTERN,
     Bsl2Reset,
     CallbackReset,
     Cp210xReset,
     DtrRtsReset,
+    EspAutoReset,
     EspClassicReset,
     EspUsbJtagReset,
+    FallbackReset,
     GpiodMultiChipReset,
     GpiodPatternReset,
     GpiodReset,
@@ -81,6 +103,7 @@ from .reset import (
     NoopReset,
     ResetStrategy,
     SlzbOsReset,
+    esp_reset_for_port,
     find_gpio_line_by_name,
     find_gpio_lines_by_name,
     find_gpiochip_by_label,
@@ -102,6 +125,7 @@ from .transport import (
     Transport,
     WebSerialTransport,
     WireTapTransport,
+    high_resolution_timer,
     transport_from_url,
     wire_tap,
 )
@@ -113,6 +137,8 @@ __version__ = version("flashio")
 __all__ = [
     "BACKEND_ENTRY_POINT_GROUP",
     "DEFAULT_COALESCE_GAP",
+    "ESP_USB_JTAG_VID_PID",
+    "GECKO_CRASH_MARKER",
     "PROBE_ENTRY_POINT_GROUP",
     "PROFILE_ENTRY_POINT_GROUP",
     "SLZB07_GPIO_PATTERN",
@@ -123,6 +149,9 @@ __all__ = [
     "SMHUB_USER_PROFILE",
     "AppInfo",
     "AppProbe",
+    "AutoProbeResult",
+    "BackendEntry",
+    "BackendFactory",
     "BackendRegistry",
     "BoardProfile",
     "BootloaderBackend",
@@ -135,11 +164,13 @@ __all__ = [
     "DtrRtsReset",
     "EntryMode",
     "EraseMode",
+    "EspAutoReset",
     "EspBackend",
     "EspClassicReset",
     "EspUsbJtagReset",
     "EzspProbe",
     "EzspProbeResult",
+    "FallbackReset",
     "FirmwareFormat",
     "FirmwareImage",
     "FlashResult",
@@ -161,6 +192,7 @@ __all__ = [
     "MtCap",
     "NoopReset",
     "ProbeError",
+    "ProbeFactory",
     "ProbeRegistry",
     "ProbeResult",
     "ProfileRegistry",
@@ -190,6 +222,7 @@ __all__ = [
     "TcpTransport",
     "Transport",
     "TransportError",
+    "UnsupportedTargetError",
     "VerificationError",
     "WebSerialTransport",
     "WireTapTransport",
@@ -200,9 +233,16 @@ __all__ = [
     "ZnpProbeResult",
     "ZsCapsInfo",
     "__version__",
+    "auto_probe",
     "backends",
+    "create_backend",
+    "create_session",
     "default_esp_stub",
+    "default_probes_for_backend",
+    "detect_crash_loop",
+    "dispatch",
     "errors",
+    "esp_reset_for_port",
     "events",
     "find_gpio_line_by_name",
     "find_gpio_lines_by_name",
@@ -210,9 +250,16 @@ __all__ = [
     "find_gpiochip_for_serial_port",
     "firmware",
     "flash_sync",
+    "get_backend_entry",
+    "high_resolution_timer",
+    "list_backends",
+    "list_probes",
     "make_active_low_boot_pattern",
+    "open_session",
     "probes",
     "profiles",
+    "register_backend",
+    "register_probe",
     "reset",
     "runtime",
     "session",

@@ -8,17 +8,24 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import os
+import sys
 
 from flashio._validation import require_non_negative_float
 from flashio.errors import BootloaderEntryError, TransportError
 from flashio.transport.base import ByteTransport, SerialControl
 
 __all__ = [
+    "ESP_USB_JTAG_VID_PID",
     "Bsl2Reset",
     "DtrRtsReset",
+    "EspAutoReset",
     "EspClassicReset",
     "EspUsbJtagReset",
+    "esp_reset_for_port",
 ]
+
+ESP_USB_JTAG_VID_PID: tuple[int, int] = (0x303A, 0x1001)
 
 
 _USB_RESET_ERRNOS: frozenset[int] = frozenset({errno.EPIPE, errno.ENODEV})
@@ -30,10 +37,6 @@ def _is_usb_reset_disconnect(err: TransportError | OSError) -> bool:
     if isinstance(target, BrokenPipeError):
         return True
     return isinstance(target, OSError) and target.errno in _USB_RESET_ERRNOS
-
-
-def _validate_delay(value: float, name: str) -> float:
-    return require_non_negative_float(value, name)
 
 
 async def _set_pins(
@@ -65,9 +68,9 @@ class DtrRtsReset:
     ) -> None:
         self.dtr_active_high = dtr_active_high
         self.inverted = inverted
-        self.reset_delay_s = _validate_delay(reset_delay_s, "reset_delay_s")
-        self.hold_delay_s = _validate_delay(hold_delay_s, "hold_delay_s")
-        self.settle_delay_s = _validate_delay(settle_delay_s, "settle_delay_s")
+        self.reset_delay_s = require_non_negative_float(reset_delay_s, "reset_delay_s")
+        self.hold_delay_s = require_non_negative_float(hold_delay_s, "hold_delay_s")
+        self.settle_delay_s = require_non_negative_float(settle_delay_s, "settle_delay_s")
 
     async def invoke(self, transport: ByteTransport) -> None:
         if not isinstance(transport, SerialControl):
@@ -109,9 +112,9 @@ class Bsl2Reset:
         settle_delay_s: float = 0.1,
     ) -> None:
         self.inverted = inverted
-        self.pre_delay_s = _validate_delay(pre_delay_s, "pre_delay_s")
-        self.hold_delay_s = _validate_delay(hold_delay_s, "hold_delay_s")
-        self.settle_delay_s = _validate_delay(settle_delay_s, "settle_delay_s")
+        self.pre_delay_s = require_non_negative_float(pre_delay_s, "pre_delay_s")
+        self.hold_delay_s = require_non_negative_float(hold_delay_s, "hold_delay_s")
+        self.settle_delay_s = require_non_negative_float(settle_delay_s, "settle_delay_s")
 
     async def invoke(self, transport: ByteTransport) -> None:
         if not isinstance(transport, SerialControl):
@@ -150,9 +153,9 @@ class EspClassicReset:
         hold_delay_s: float = 0.05,
         settle_delay_s: float = 0.05,
     ) -> None:
-        self.reset_delay_s = _validate_delay(reset_delay_s, "reset_delay_s")
-        self.hold_delay_s = _validate_delay(hold_delay_s, "hold_delay_s")
-        self.settle_delay_s = _validate_delay(settle_delay_s, "settle_delay_s")
+        self.reset_delay_s = require_non_negative_float(reset_delay_s, "reset_delay_s")
+        self.hold_delay_s = require_non_negative_float(hold_delay_s, "hold_delay_s")
+        self.settle_delay_s = require_non_negative_float(settle_delay_s, "settle_delay_s")
 
     async def invoke(self, transport: ByteTransport) -> None:
         if not isinstance(transport, SerialControl):
@@ -203,10 +206,10 @@ class EspUsbJtagReset:
         reset_delay_s: float = 0.1,
         settle_delay_s: float = 0.1,
     ) -> None:
-        self.idle_delay_s = _validate_delay(idle_delay_s, "idle_delay_s")
-        self.strap_delay_s = _validate_delay(strap_delay_s, "strap_delay_s")
-        self.reset_delay_s = _validate_delay(reset_delay_s, "reset_delay_s")
-        self.settle_delay_s = _validate_delay(settle_delay_s, "settle_delay_s")
+        self.idle_delay_s = require_non_negative_float(idle_delay_s, "idle_delay_s")
+        self.strap_delay_s = require_non_negative_float(strap_delay_s, "strap_delay_s")
+        self.reset_delay_s = require_non_negative_float(reset_delay_s, "reset_delay_s")
+        self.settle_delay_s = require_non_negative_float(settle_delay_s, "settle_delay_s")
 
     async def enter_bootloader(self, transport: ByteTransport) -> None:
         """Enter ROM download mode via the native ESP USB-Serial/JTAG line sequence."""
@@ -273,3 +276,99 @@ class EspUsbJtagReset:
                 raise BootloaderEntryError(f"ESP USB-Serial/JTAG app reset failed: {err}") from err
         if self.settle_delay_s > 0:
             await asyncio.sleep(self.settle_delay_s)
+
+
+def _port_matches(device: str, raw_port: str, resolved_port: str) -> bool:
+    if device == raw_port or os.path.realpath(device) == resolved_port:
+        return True
+    if sys.platform == "win32":
+        norm_dev = device.removeprefix("\\\\.\\").casefold()
+        norm_port = raw_port.removeprefix("\\\\.\\").casefold()
+        return norm_dev == norm_port
+    else:
+        return False
+
+
+def esp_reset_for_port(
+    port: str | os.PathLike[str],
+    *,
+    usb_jtag: EspUsbJtagReset | None = None,
+    classic: EspClassicReset | None = None,
+) -> EspUsbJtagReset | EspClassicReset:
+    """Select :class:`EspUsbJtagReset` for Espressif ``303A:1001``, else :class:`EspClassicReset`."""
+    raw_port = os.fspath(port)
+    resolved_port = os.path.realpath(raw_port)
+    try:
+        from serial.tools import list_ports
+    except ModuleNotFoundError:
+        return classic if classic is not None else EspClassicReset()
+
+    for info in list_ports.comports():
+        device = getattr(info, "device", None)
+        if not isinstance(device, str):
+            continue
+        if _port_matches(device, raw_port, resolved_port):
+            if (getattr(info, "vid", None), getattr(info, "pid", None)) == ESP_USB_JTAG_VID_PID:
+                return usb_jtag if usb_jtag is not None else EspUsbJtagReset()
+            return classic if classic is not None else EspClassicReset()
+    return classic if classic is not None else EspClassicReset()
+
+
+def _extract_transport_port(transport: ByteTransport | None) -> str | None:
+    current: object | None = transport
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        url = getattr(current, "url", None)
+        if isinstance(url, str) and url:
+            return url
+        current = getattr(current, "inner", None)
+    return None
+
+
+class EspAutoReset:
+    """Auto-select :class:`EspUsbJtagReset` (``303A:1001``) or :class:`EspClassicReset` per port."""
+
+    name: str = "esp_auto"
+
+    def __init__(
+        self,
+        port: str | os.PathLike[str] | None = None,
+        *,
+        usb_jtag: EspUsbJtagReset | None = None,
+        classic: EspClassicReset | None = None,
+    ) -> None:
+        self._port = os.fspath(port) if port is not None else None
+        self._usb_jtag = usb_jtag
+        self._classic = classic
+
+    def resolve(self, transport: ByteTransport | None = None) -> EspUsbJtagReset | EspClassicReset:
+        """Resolve the concrete ESP reset strategy for the configured or transport port."""
+        target_port = self._port if self._port is not None else _extract_transport_port(transport)
+        if target_port is not None:
+            return esp_reset_for_port(target_port, usb_jtag=self._usb_jtag, classic=self._classic)
+        return self._classic if self._classic is not None else EspClassicReset()
+
+    async def invoke(self, transport: ByteTransport) -> None:
+        """Invoke the resolved ESP bootloader entry sequence."""
+        await self.resolve(transport).invoke(transport)
+
+    async def reset_to_app(self, transport: ByteTransport) -> None:
+        """Hard-reset the ESP target back into application firmware."""
+        strategy = self.resolve(transport)
+        if isinstance(strategy, EspUsbJtagReset):
+            await strategy.reset_to_app(transport)
+            return
+        if not isinstance(transport, SerialControl):
+            raise BootloaderEntryError("EspAutoReset requires a SerialControl-capable transport")
+        try:
+            await transport.set_lines(dtr=False, rts=True)
+            try:
+                if strategy.reset_delay_s > 0:
+                    await asyncio.sleep(strategy.reset_delay_s)
+            finally:
+                await transport.set_lines(dtr=False, rts=False)
+            if strategy.settle_delay_s > 0:
+                await asyncio.sleep(strategy.settle_delay_s)
+        except (TransportError, OSError) as err:
+            raise BootloaderEntryError(f"ESP app reset failed: {err}") from err

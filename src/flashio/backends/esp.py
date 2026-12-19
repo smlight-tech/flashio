@@ -371,6 +371,7 @@ class EspBackend:
 
         old_user = await self.read_reg(transport, regs.user)
         old_user2 = await self.read_reg(transport, regs.user2)
+        primary_exc: BaseException | None = None
         try:
             await self.write_reg(transport, regs.miso_dlen, 23)
             await self.write_reg(transport, regs.user, _SPI_USER_COMMAND | _SPI_USER_MISO)
@@ -382,11 +383,21 @@ class EspBackend:
                     break
             else:
                 raise BootloaderEntryError(f"SPI1 RDID timed out on {chip.name}")
-            return (await self.read_reg(transport, regs.w0)) & 0xFFFFFF
+            jedec_id = (await self.read_reg(transport, regs.w0)) & 0xFFFFFF
+        except BaseException as err:
+            primary_exc = err
+            raise
         finally:
-            with contextlib.suppress(FlasherError, OSError):
-                await self.write_reg(transport, regs.user, old_user)
-                await self.write_reg(transport, regs.user2, old_user2)
+            restore_err: Exception | None = None
+            for reg_addr, reg_val in ((regs.user, old_user), (regs.user2, old_user2)):
+                try:
+                    await self.write_reg(transport, reg_addr, reg_val)
+                except (FlasherError, OSError) as err:
+                    if restore_err is None:
+                        restore_err = err
+            if restore_err is not None and primary_exc is None:
+                raise restore_err
+        return jedec_id
 
     async def change_baudrate(self, transport: ByteTransport, new_baudrate: int) -> None:
         """Negotiate a new UART baudrate via ``CHANGE_BAUDRATE`` (``0x0F``)."""
@@ -886,10 +897,23 @@ class EspBackend:
         """Boot the application via ``RUN_USER_CODE`` / ``FLASH_END(reboot=True)`` (or RTS pulse fallback)."""
         del target
         state = self._state(transport)
-        cmd = EspCommand.RUN_USER_CODE if state.stub_active else EspCommand.FLASH_END
-        payload = b"" if state.stub_active else encode_flash_end_payload(reboot=True)
+        if state.stub_active:
+            # Match esptool: stub RUN_USER_CODE jumps immediately to user code without
+            # sending a reply frame (awaiting a response would time out on TCP bridges).
+            frame = encode_esp_command(EspCommand.RUN_USER_CODE, b"", checksum=0)
+            try:
+                await transport.write(frame)
+                await transport.drain()
+            except OSError as err:
+                raise TransportError(
+                    f"I/O error sending ESP RUN_USER_CODE (0x{EspCommand.RUN_USER_CODE:02X}): {err}"
+                ) from err
+            state.stub_active = False
+            return
+
+        payload = encode_flash_end_payload(reboot=True)
         try:
-            await self._command(transport, cmd, payload, error_cls=TransportError)
+            await self._command(transport, EspCommand.FLASH_END, payload, error_cls=TransportError)
         except TransportError:
             if not isinstance(transport, SerialControl):
                 raise

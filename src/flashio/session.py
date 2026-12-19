@@ -13,7 +13,7 @@ from typing import Literal, Protocol, runtime_checkable
 
 from wirespec import SiliconProfile
 
-from flashio.backends.base import BackendRegistry, EraseMode
+from flashio.backends.base import BackendRegistry, BootloaderBackend, EraseMode
 from flashio.errors import (
     BootloaderEntryError,
     FlasherError,
@@ -26,8 +26,9 @@ from flashio.firmware import FirmwareImage
 from flashio.probes._sweep import probe_with_sweep
 from flashio.probes.base import AppProbe, ProbeRegistry
 from flashio.profiles import ProfileRegistry
-from flashio.reset.base import NoopReset, ResetStrategy
+from flashio.reset.base import FallbackReset, NoopReset, ResetStrategy
 from flashio.transport.base import ByteTransport, SerialControl
+from flashio.transport.serial import high_resolution_timer
 from flashio.transport.tcp import unwrap_tcp_transport
 
 __all__ = [
@@ -54,13 +55,28 @@ class FlashSession:
         self,
         transport: ByteTransport,
         *,
-        reset: ResetStrategy | None = None,
+        reset: ResetStrategy | Sequence[ResetStrategy] | None = None,
         probes: ProbeRegistry | None = None,
         backends: BackendRegistry | None = None,
         profiles: ProfileRegistry | None = None,
     ) -> None:
         self.transport = transport
-        self.reset: ResetStrategy = NoopReset() if reset is None else reset
+        if reset is None:
+            noop = NoopReset()
+            self.reset: ResetStrategy = noop
+            self._reset_strategies: tuple[ResetStrategy, ...] = (noop,)
+        elif isinstance(reset, FallbackReset):
+            self.reset = reset
+            self._reset_strategies = reset.strategies
+        elif isinstance(reset, Sequence):
+            if not reset:
+                raise ValueError("reset sequence must not be empty")
+            resolved_resets = tuple(reset)
+            self.reset = resolved_resets[0] if len(resolved_resets) == 1 else FallbackReset(resolved_resets)
+            self._reset_strategies = resolved_resets
+        else:
+            self.reset = reset
+            self._reset_strategies = (reset,)
         self.probes = ProbeRegistry.with_defaults() if probes is None else probes
         self.backends = BackendRegistry.with_defaults() if backends is None else backends
         self.profiles = ProfileRegistry.with_defaults() if profiles is None else profiles
@@ -108,6 +124,19 @@ class FlashSession:
             await self.transport.set_baudrate(baud)
         return ProbeResult(app=app, entered_bootloader=True, bootloader_baudrate=baud)
 
+    async def _connect_with_tcp_retry(self, driver: BootloaderBackend) -> None:
+        tcp_inner = unwrap_tcp_transport(self.transport)
+        if tcp_inner is not None and not tcp_inner.is_connected:
+            await tcp_inner.reconnect()
+        try:
+            await driver.connect(self.transport)
+        except (BootloaderEntryError, TransportError):
+            if tcp_inner is not None and not tcp_inner.is_connected:
+                await tcp_inner.reconnect()
+                await driver.connect(self.transport)
+            else:
+                raise
+
     async def flash(
         self,
         image: FirmwareImage,
@@ -123,6 +152,34 @@ class FlashSession:
         on_progress: ProgressCallback | None = None,
     ) -> FlashResult:
         """Run entry -> connect -> identify -> validate -> erase -> write -> verify -> reset."""
+        with high_resolution_timer(1):
+            return await self._flash_impl(
+                image,
+                backend=backend,
+                entry_mode=entry_mode,
+                probe_names=probe_names,
+                profile=profile,
+                erase=erase,
+                force=force,
+                verify=verify,
+                reset_after=reset_after,
+                on_progress=on_progress,
+            )
+
+    async def _flash_impl(
+        self,
+        image: FirmwareImage,
+        *,
+        backend: str,
+        entry_mode: EntryMode,
+        probe_names: Sequence[str] | None,
+        profile: SiliconProfile | str | None,
+        erase: EraseMode,
+        force: bool,
+        verify: bool,
+        reset_after: bool,
+        on_progress: ProgressCallback | None,
+    ) -> FlashResult:
         if entry_mode not in _VALID_ENTRY_MODES:
             raise ValueError(f"Unsupported entry_mode: {entry_mode!r}")
         if erase not in _VALID_ERASE_MODES:
@@ -151,57 +208,88 @@ class FlashSession:
                 on_progress(ProgressEvent(stage=stage, current=current, total=total))
 
         probe_result: ProbeResult | None = None
-        _emit(Stage.ENTRY, 0, 1)
         if entry_mode == "bootloader_only":
-            pass
-        elif entry_mode == "hardware_only":
-            await self.reset.invoke(self.transport)
+            _emit(Stage.ENTRY, 0, 1)
+            _emit(Stage.ENTRY, 1, 1)
+            _emit(Stage.CONNECT, 0, 1)
+            await self._connect_with_tcp_retry(driver)
+            _emit(Stage.CONNECT, 1, 1)
         elif entry_mode == "app_only":
+            _emit(Stage.ENTRY, 0, 1)
             probe_result = await self._enter_via_app_probe(
                 driver_name=driver.name,
                 probe_names=probe_names,
             )
-        else:
-            try:
-                await self.reset.invoke(self.transport)
-            except BootloaderEntryError:
-                _LOGGER.debug("Hardware reset failed in auto mode; falling back to app probe")
-                probe_result = await self._enter_via_app_probe(
-                    driver_name=driver.name,
-                    probe_names=probe_names,
-                )
-        _emit(Stage.ENTRY, 1, 1)
-
-        _emit(Stage.CONNECT, 0, 1)
-        tcp_inner = unwrap_tcp_transport(self.transport)
-        if tcp_inner is not None and not tcp_inner.is_connected:
-            await tcp_inner.reconnect()
-        try:
-            await driver.connect(self.transport)
-        except (BootloaderEntryError, TransportError) as first_err:
-            if tcp_inner is not None and not tcp_inner.is_connected:
-                await tcp_inner.reconnect()
+            _emit(Stage.ENTRY, 1, 1)
+            _emit(Stage.CONNECT, 0, 1)
+            await self._connect_with_tcp_retry(driver)
+            _emit(Stage.CONNECT, 1, 1)
+        elif entry_mode == "hardware_only":
+            total_strategies = len(self._reset_strategies)
+            for idx, strategy in enumerate(self._reset_strategies):
                 try:
-                    await driver.connect(self.transport)
+                    _emit(Stage.ENTRY, 0, 1)
+                    await strategy.invoke(self.transport)
+                    _emit(Stage.ENTRY, 1, 1)
+                    _emit(Stage.CONNECT, 0, 1)
+                    await self._connect_with_tcp_retry(driver)
+                    _emit(Stage.CONNECT, 1, 1)
+                    break
                 except BootloaderEntryError:
-                    if entry_mode != "auto" or probe_result is not None:
-                        raise
+                    if idx + 1 < total_strategies:
+                        _LOGGER.debug("Reset strategy %r failed; trying fallback", strategy.name)
+                        continue
+                    raise
+        else:
+            total_strategies = len(self._reset_strategies)
+            connected = False
+            entry_done = False
+            hw_err: BootloaderEntryError | None = None
+            for idx, strategy in enumerate(self._reset_strategies):
+                entry_done = False
+                _emit(Stage.ENTRY, 0, 1)
+                try:
+                    await strategy.invoke(self.transport)
+                except BootloaderEntryError as err:
+                    hw_err = err
+                    if idx + 1 < total_strategies:
+                        _LOGGER.debug("Reset strategy %r failed; trying fallback", strategy.name)
+                        continue
+                    break
+                entry_done = True
+                _emit(Stage.ENTRY, 1, 1)
+                _emit(Stage.CONNECT, 0, 1)
+                try:
+                    await self._connect_with_tcp_retry(driver)
+                except BootloaderEntryError as err:
+                    hw_err = err
+                    if idx + 1 < total_strategies:
+                        _LOGGER.debug("Bootloader connect after %r failed; trying fallback", strategy.name)
+                        continue
+                    break
+                _emit(Stage.CONNECT, 1, 1)
+                connected = True
+                break
+
+            if not connected:
+                _LOGGER.debug("Hardware reset failed in auto mode; falling back to app probe")
+                try:
                     probe_result = await self._enter_via_app_probe(
                         driver_name=driver.name,
                         probe_names=probe_names,
                     )
-                    await driver.connect(self.transport)
-            elif isinstance(first_err, BootloaderEntryError):
-                if entry_mode != "auto" or probe_result is not None:
+                    if not entry_done:
+                        _emit(Stage.ENTRY, 1, 1)
+                        _emit(Stage.CONNECT, 0, 1)
+                    await self._connect_with_tcp_retry(driver)
+                    _emit(Stage.CONNECT, 1, 1)
+                except (BootloaderEntryError, TransportError) as probe_err:
+                    if hw_err is not None:
+                        raise BootloaderEntryError(
+                            f"Auto bootloader entry failed: hardware reset failed ({hw_err}); "
+                            f"application probe fallback failed ({probe_err})"
+                        ) from hw_err
                     raise
-                probe_result = await self._enter_via_app_probe(
-                    driver_name=driver.name,
-                    probe_names=probe_names,
-                )
-                await driver.connect(self.transport)
-            else:
-                raise
-        _emit(Stage.CONNECT, 1, 1)
 
         _emit(Stage.IDENTIFY, 0, 1)
         target = await driver.identify(self.transport)

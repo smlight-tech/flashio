@@ -13,6 +13,7 @@ __all__ = [
     "ImageValidationError",
     "ProbeError",
     "TransportError",
+    "UnsupportedTargetError",
     "VerificationError",
 ]
 
@@ -47,3 +48,7 @@ class FlashWriteError(FlasherError):
 
 class VerificationError(FlasherError):
     """Post-write verification mismatch (CRC32, read-back, or slot confirmation)."""
+
+
+class UnsupportedTargetError(FlasherError):
+    """Target silicon or hardware revision is not supported by this backend."""

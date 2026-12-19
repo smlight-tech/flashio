@@ -5,10 +5,11 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Literal
 
-from wirespec.mt import MtError, MtStatus, MtSubsystem, MtSysCommand, MtType, mt_cmd0
+from wirespec.mt import MtCap, MtError, MtStatus, MtSubsystem, MtSysCommand, MtType, mt_cmd0
 from wirespec.runtime import (
     AUTOBAUD_RATES,
     RuntimeCap,
@@ -25,7 +26,7 @@ from wirespec.runtime import (
     encode_spinel_runtime_caps_get,
     encode_spinel_runtime_query,
 )
-from wirespec.spinel import SpinelError, SpinelProperty
+from wirespec.spinel import SpinelError, SpinelProperty, SpinelStatus
 
 from flashio._validation import require_positive_float
 from flashio.errors import BootloaderEntryError, ProbeError
@@ -40,6 +41,7 @@ __all__ = [
 ]
 
 _DEFAULT_TIMEOUT = 1.0
+_LOGGER = logging.getLogger("flashio.probes.zerostack")
 
 
 @dataclass(frozen=True)
@@ -52,6 +54,7 @@ class ZeroStackRuntimeInfo:
     zs_caps: ZsCapsInfo | None = None
     znp_probe: ZnpProbeResult | None = None
     spinel_probe: SpinelProbeResult | None = None
+    model_name: str | None = None
 
 
 def _mode_label(mode: RuntimeMode | int) -> str:
@@ -59,7 +62,12 @@ def _mode_label(mode: RuntimeMode | int) -> str:
 
 
 class ZeroStackProbe:
-    """ZeroStack runtime probe composing :class:`ZnpProbe` (MT) and :class:`SpinelProbe` (Spinel)."""
+    """ZeroStack runtime probe composing :class:`ZnpProbe` (MT) and :class:`SpinelProbe` (Spinel).
+
+    The initial MT (``SYS_PING``) and Spinel (``PROTOCOL_VERSION``) requests perform one
+    auto-baud retry on timeout, splitting ``timeout`` in half (``timeout / 2`` per attempt)
+    so total worst-case latency on unresponsive ports remains bounded.
+    """
 
     name: str = "zerostack"
     default_baudrates: tuple[int, ...] = AUTOBAUD_RATES
@@ -82,23 +90,26 @@ class ZeroStackProbe:
         *,
         timeout: float,
     ) -> ZeroStackRuntimeInfo:
-        if not znp_res.supports_zs_caps:
-            raise ProbeError(f"Target answered MT SYS_PING (0x{znp_res.capabilities:04X}) without MT_CAP_ZS (0x2000)")
-
         sys_srsp_cmd0 = mt_cmd0(MtType.SRSP, MtSubsystem.SYS)
-        caps_frame = await mt_sreq(
-            transport,
-            encode_mt_zs_caps_req(),
-            expected_cmd0=sys_srsp_cmd0,
-            expected_cmd1=int(MtSysCommand.ZS_CAPS),
-            timeout=timeout,
-        )
-        try:
-            zs_caps = decode_mt_zs_caps_srsp(caps_frame)
-        except (MtError, RuntimeWireError) as err:
-            raise ProbeError(f"Invalid SYS_ZS_CAPS SRSP: {err}") from err
-        if zs_caps.status != int(MtStatus.SUCCESS):
-            raise ProbeError(f"SYS_ZS_CAPS failed with MT status 0x{zs_caps.status:02X}")
+        zs_caps: ZsCapsInfo | None = None
+        compiled_runtimes = RuntimeCap.NONE
+        if znp_res.supports_zs_caps:
+            caps_frame = await mt_sreq(
+                transport,
+                encode_mt_zs_caps_req(),
+                expected_cmd0=sys_srsp_cmd0,
+                expected_cmd1=int(MtSysCommand.ZS_CAPS),
+                timeout=timeout,
+            )
+            try:
+                zs_caps = decode_mt_zs_caps_srsp(caps_frame)
+            except (MtError, RuntimeWireError) as err:
+                raise ProbeError(f"Invalid SYS_ZS_CAPS SRSP: {err}") from err
+            if zs_caps.status != int(MtStatus.SUCCESS):
+                raise ProbeError(f"SYS_ZS_CAPS failed with MT status 0x{zs_caps.status:02X}")
+            compiled_runtimes = zs_caps.compiled_runtimes
+        elif znp_res.capabilities != int(MtCap.SYS):
+            raise ProbeError(f"Target answered MT SYS_PING (0x{znp_res.capabilities:04X}) without MT_CAP_ZS (0x2000)")
 
         rt_frame = await mt_sreq(
             transport,
@@ -114,13 +125,60 @@ class ZeroStackProbe:
         if rt_resp.status != int(MtStatus.SUCCESS):
             raise ProbeError(f"SYS_RUNTIME_SELECT query failed with MT status 0x{rt_resp.status:02X}")
 
+        model_name: str | None = None
+        if znp_res.supports_zs_caps:
+            try:
+                model_name = await self.znp.query_model_name(transport, timeout=timeout)
+            except ProbeError as err:
+                _LOGGER.debug("Ignoring SYS_MODEL_NAME failure after ZeroStack MT match: %s", err)
+                model_name = None
+
         return ZeroStackRuntimeInfo(
             wire_protocol="mt",
             header=rt_resp.header,
-            compiled_runtimes=zs_caps.compiled_runtimes,
+            compiled_runtimes=compiled_runtimes,
             zs_caps=zs_caps,
             znp_probe=znp_res,
+            model_name=model_name,
         )
+
+    async def _ping_with_autobaud_retry(
+        self,
+        transport: ByteTransport,
+        *,
+        timeout: float,
+    ) -> ZnpProbeResult:
+        attempt_timeout = timeout / 2.0
+        try:
+            return await self.znp.ping(transport, timeout=attempt_timeout)
+        except ProbeError as err:
+            if not isinstance(err.__cause__, TimeoutError):
+                raise
+            await transport.clear_rx()
+            return await self.znp.ping(transport, timeout=attempt_timeout)
+
+    async def _spinel_query_with_autobaud_retry(
+        self,
+        transport: ByteTransport,
+        *,
+        timeout: float,
+    ) -> SpinelProbeResult:
+        attempt_timeout = timeout / 2.0
+        try:
+            return await self.spinel.query(
+                transport,
+                timeout=attempt_timeout,
+                fetch_ncp_version=False,
+            )
+        except ProbeError as err:
+            if not isinstance(err.__cause__, TimeoutError):
+                raise
+            await transport.clear_rx()
+            return await self.spinel.query(
+                transport,
+                timeout=attempt_timeout,
+                fetch_ncp_version=False,
+            )
 
     async def query_mt(
         self,
@@ -130,7 +188,7 @@ class ZeroStackProbe:
     ) -> ZeroStackRuntimeInfo:
         """Query ZeroStack capabilities and active runtime over MT."""
         effective_timeout = self.timeout if timeout is None else timeout
-        znp_res = await self.znp.ping(transport, timeout=effective_timeout)
+        znp_res = await self._ping_with_autobaud_retry(transport, timeout=effective_timeout)
         return await self._query_mt_after_ping(transport, znp_res, timeout=effective_timeout)
 
     async def query_spinel(
@@ -141,11 +199,7 @@ class ZeroStackProbe:
     ) -> ZeroStackRuntimeInfo:
         """Query ZeroStack capabilities and active runtime over Spinel."""
         effective_timeout = self.timeout if timeout is None else timeout
-        spinel_res = await self.spinel.query(
-            transport,
-            timeout=effective_timeout,
-            fetch_ncp_version=False,
-        )
+        spinel_res = await self._spinel_query_with_autobaud_retry(transport, timeout=effective_timeout)
 
         caps_frame = await spinel_request(
             transport,
@@ -156,7 +210,12 @@ class ZeroStackProbe:
         )
         try:
             compiled = decode_spinel_runtime_caps(caps_frame)
-        except (SpinelError, RuntimeWireError) as err:
+        except RuntimeWireError as err:
+            if err.spinel_status == int(SpinelStatus.PROP_NOT_FOUND):
+                compiled = RuntimeCap.NONE
+            else:
+                raise ProbeError(f"Invalid Spinel runtime caps response: {err}") from err
+        except SpinelError as err:
             raise ProbeError(f"Invalid Spinel runtime caps response: {err}") from err
 
         rt_frame = await spinel_request(
@@ -187,7 +246,7 @@ class ZeroStackProbe:
         """Auto-detect MT or Spinel wire mode and query ZeroStack runtime state."""
         effective_timeout = self.timeout if timeout is None else timeout
         try:
-            znp_res = await self.znp.ping(transport, timeout=effective_timeout)
+            znp_res = await self._ping_with_autobaud_retry(transport, timeout=effective_timeout)
         except ProbeError as err:
             if not isinstance(err.__cause__, TimeoutError):
                 raise
@@ -202,14 +261,18 @@ class ZeroStackProbe:
             info = await self.query(transport)
         except ProbeError:
             return None
+        metadata: dict[str, str] = {
+            "wire_protocol": info.wire_protocol,
+            "active_runtime": _mode_label(info.header.active),
+            "compiled_runtimes": str(int(info.compiled_runtimes)),
+            "epoch": str(info.header.epoch),
+        }
+        if info.model_name is not None:
+            metadata["model"] = info.model_name
         return AppInfo(
             protocol=self.name,
-            metadata={
-                "wire_protocol": info.wire_protocol,
-                "active_runtime": _mode_label(info.header.active),
-                "compiled_runtimes": str(int(info.compiled_runtimes)),
-                "epoch": str(info.header.epoch),
-            },
+            target_hint=info.model_name,
+            metadata=metadata,
         )
 
     async def enter_bootloader(self, transport: ByteTransport) -> int | None:

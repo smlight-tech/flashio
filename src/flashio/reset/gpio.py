@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import importlib
 import os
 import re
@@ -178,7 +179,11 @@ def find_gpio_lines_by_name(
                         offset = chip.line_offset_from_id(name)
                         resolved[name] = int(offset)
                     matches.append((chip_path, resolved))
-            except (OSError, ValueError, KeyError):
+            except PermissionError as err:
+                raise BootloaderEntryError(f"Permission denied accessing GPIO chip {chip_path!r}: {err}") from err
+            except (OSError, ValueError, KeyError) as err:
+                if isinstance(err, OSError) and err.errno in (errno.EACCES, errno.EPERM):
+                    raise BootloaderEntryError(f"Permission denied accessing GPIO chip {chip_path!r}: {err}") from err
                 continue
 
     if not matches:
@@ -282,7 +287,11 @@ def find_gpiochip_by_label(
             chip_path = str(entry)
             try:
                 chip_label = _read_chip_label(gpiod, chip_path)
-            except OSError:
+            except PermissionError as err:
+                raise BootloaderEntryError(f"Permission denied accessing GPIO chip {chip_path!r}: {err}") from err
+            except OSError as err:
+                if err.errno in (errno.EACCES, errno.EPERM):
+                    raise BootloaderEntryError(f"Permission denied accessing GPIO chip {chip_path!r}: {err}") from err
                 continue
             if chip_label == label:
                 matches.append(chip_path)

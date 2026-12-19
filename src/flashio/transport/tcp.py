@@ -6,13 +6,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import socket
+import sys
 from collections.abc import Buffer
 from types import TracebackType
-from typing import Self
+from typing import Any, Self
 from urllib.parse import urlparse
 
-from flashio._validation import require_positive_float
+from flashio._validation import require_non_negative_float, require_positive_float, require_positive_int
 from flashio.errors import TransportError
 from flashio.transport.base import ByteTransport, RxBuffer
 
@@ -23,6 +25,36 @@ __all__ = [
 
 _SUPPORTED_SCHEMES = frozenset({"socket", "tcp"})
 _CLOSE_TIMEOUT = 1.0
+_DEFAULT_CONNECT_RETRIES = 3
+_DEFAULT_RETRY_DELAY_S = 0.08
+_KEEPALIVE_IDLE_S = 10
+_KEEPALIVE_INTERVAL_S = 3
+_KEEPALIVE_COUNT = 3
+
+
+def _configure_keepalive_timers(sock: Any) -> None:
+    """Apply platform-specific TCP keepalive timers on a best-effort basis."""
+    if sys.platform == "win32":
+        sio = getattr(socket, "SIO_KEEPALIVE_VALS", None)
+        ioctl = getattr(sock, "ioctl", None)
+        if sio is not None and callable(ioctl):
+            with contextlib.suppress(OSError):
+                ioctl(sio, (1, _KEEPALIVE_IDLE_S * 1000, _KEEPALIVE_INTERVAL_S * 1000))
+    else:
+        idle_opt = getattr(socket, "TCP_KEEPIDLE", None)
+        if idle_opt is None:
+            idle_opt = getattr(socket, "TCP_KEEPALIVE", None)
+        if idle_opt is not None:
+            with contextlib.suppress(OSError):
+                sock.setsockopt(socket.IPPROTO_TCP, idle_opt, _KEEPALIVE_IDLE_S)
+        intvl_opt = getattr(socket, "TCP_KEEPINTVL", None)
+        if intvl_opt is not None:
+            with contextlib.suppress(OSError):
+                sock.setsockopt(socket.IPPROTO_TCP, intvl_opt, _KEEPALIVE_INTERVAL_S)
+        cnt_opt = getattr(socket, "TCP_KEEPCNT", None)
+        if cnt_opt is not None:
+            with contextlib.suppress(OSError):
+                sock.setsockopt(socket.IPPROTO_TCP, cnt_opt, _KEEPALIVE_COUNT)
 
 
 class _TcpProtocol(asyncio.Protocol):
@@ -64,6 +96,8 @@ class TcpTransport:
         connect_timeout: float = 5.0,
         nodelay: bool = True,
         keepalive: bool = True,
+        connect_retries: int = _DEFAULT_CONNECT_RETRIES,
+        retry_delay: float = _DEFAULT_RETRY_DELAY_S,
     ) -> None:
         if not host:
             raise ValueError("host must be non-empty")
@@ -74,6 +108,8 @@ class TcpTransport:
         self._connect_timeout = require_positive_float(connect_timeout, "connect_timeout")
         self._nodelay = nodelay
         self._keepalive = keepalive
+        self._connect_retries = require_positive_int(connect_retries, "connect_retries")
+        self._retry_delay = require_non_negative_float(retry_delay, "retry_delay")
         self._rx = RxBuffer()
         self._transport: asyncio.Transport | None = None
         self._protocol: _TcpProtocol | None = None
@@ -86,8 +122,12 @@ class TcpTransport:
         connect_timeout: float = 5.0,
         nodelay: bool = True,
         keepalive: bool = True,
+        connect_retries: int = _DEFAULT_CONNECT_RETRIES,
+        retry_delay: float = _DEFAULT_RETRY_DELAY_S,
     ) -> Self:
         """Construct a :class:`TcpTransport` from a ``socket://host:port`` or ``tcp://host:port`` URI."""
+        if not isinstance(uri, str) or uri != uri.strip():
+            raise ValueError(f"TCP URI must not contain leading or trailing whitespace: {uri!r}")
         parsed = urlparse(uri)
         if parsed.scheme not in _SUPPORTED_SCHEMES:
             raise ValueError(f"Unsupported TCP URI scheme {parsed.scheme!r} (expected 'socket://' or 'tcp://')")
@@ -109,6 +149,8 @@ class TcpTransport:
             connect_timeout=connect_timeout,
             nodelay=nodelay,
             keepalive=keepalive,
+            connect_retries=connect_retries,
+            retry_delay=retry_delay,
         )
 
     def _require_open(self) -> tuple[asyncio.Transport, _TcpProtocol]:
@@ -134,16 +176,34 @@ class TcpTransport:
         loop = asyncio.get_running_loop()
         rx = RxBuffer()
         protocol = _TcpProtocol(rx)
-        try:
-            transport, _ = await asyncio.wait_for(
-                loop.create_connection(lambda: protocol, self.host, self.port),
-                timeout=self._connect_timeout,
-            )
-        except TimeoutError as err:
-            raise TransportError(f"Timed out connecting to {self.host}:{self.port}") from err
-        except OSError as err:
-            raise TransportError(f"Failed to connect to {self.host}:{self.port}: {err}") from err
+        deadline = loop.time() + self._connect_timeout
+        transport: asyncio.Transport | None = None
 
+        for attempt in range(self._connect_retries):
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise TransportError(f"Timed out connecting to {self.host}:{self.port}")
+            try:
+                transport, _ = await asyncio.wait_for(
+                    loop.create_connection(lambda: protocol, self.host, self.port),
+                    timeout=remaining,
+                )
+                break
+            except TimeoutError as err:
+                raise TransportError(f"Timed out connecting to {self.host}:{self.port}") from err
+            except ConnectionRefusedError as err:
+                if attempt + 1 >= self._connect_retries:
+                    raise TransportError(f"Failed to connect to {self.host}:{self.port}: {err}") from err
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise TransportError(f"Failed to connect to {self.host}:{self.port}: {err}") from err
+                sleep_s = min(self._retry_delay, remaining)
+                if sleep_s > 0:
+                    await asyncio.sleep(sleep_s)
+            except OSError as err:
+                raise TransportError(f"Failed to connect to {self.host}:{self.port}: {err}") from err
+
+        assert transport is not None
         sock = transport.get_extra_info("socket")
         if sock is not None and hasattr(sock, "setsockopt"):
             try:
@@ -151,6 +211,7 @@ class TcpTransport:
                     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 if self._keepalive:
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                    _configure_keepalive_timers(sock)
             except OSError as err:
                 transport.close()
                 raise TransportError(f"Failed to configure TCP socket on {self.host}:{self.port}: {err}") from err
@@ -184,6 +245,10 @@ class TcpTransport:
         self._rx.feed_eof()
 
         if transport is not None:
+            sock = transport.get_extra_info("socket")
+            if sock is not None and hasattr(sock, "shutdown"):
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
             transport.close()
             if protocol is not None and not protocol.closed.is_set():
                 try:

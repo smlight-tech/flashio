@@ -9,39 +9,54 @@ import asyncio
 import errno
 import sys
 import types
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
+from wirespec import FirmwareFormat
 
 from flashio import (
+    ESP_USB_JTAG_VID_PID,
     SLZB07_GPIO_PATTERN,
     SMHUB_CC_PROFILE,
     SMHUB_EFR_PROFILE,
     SMHUB_PROFILES,
     SMHUB_USER_PROFILE,
+    AppInfo,
+    BackendRegistry,
     BoardProfile,
     BootloaderEntryError,
     Bsl2Reset,
+    CallbackReset,
     Cp210xReset,
     DtrRtsReset,
+    EspAutoReset,
+    EspClassicReset,
     EspUsbJtagReset,
+    FallbackReset,
+    FirmwareImage,
+    FlashSession,
     GpiodPatternReset,
     GpiodReset,
     GpioPattern,
     GpioStep,
     MemoryTransport,
+    ProbeRegistry,
     ResetStrategy,
+    SerialTransport,
+    TargetInfo,
     TcpTransport,
     TransportError,
     WireTapTransport,
+    esp_reset_for_port,
     find_gpio_lines_by_name,
     find_gpiochip_by_label,
     find_gpiochip_for_serial_port,
     make_active_low_boot_pattern,
 )
 from flashio.reset import GpiodMultiChipReset, find_gpio_line_by_name
+from flashio.transport.base import ByteTransport
 
 
 class _RecordingSerialTransport(MemoryTransport):
@@ -1344,3 +1359,318 @@ async def test_gpiod_multi_chip_reset_resolution_and_validation_errors(
         GpiodMultiChipReset("efr32_rst", "efr32_flsh", step_delay_s=-0.1)
     with pytest.raises(ValueError, match="settle_delay_s"):
         GpiodMultiChipReset("efr32_rst", "efr32_flsh", settle_delay_s=-0.1)
+
+
+class _ConnectFailOnceBackend:
+    name: str = "dummy"
+
+    def __init__(self, *, fail_connects: int = 1) -> None:
+        self._remaining_fails = fail_connects
+        self.connect_attempts = 0
+        self.reset_called = False
+
+    async def connect(self, transport: ByteTransport) -> None:
+        del transport
+        self.connect_attempts += 1
+        if self._remaining_fails > 0:
+            self._remaining_fails -= 1
+            raise BootloaderEntryError(f"connect attempt {self.connect_attempts} failed")
+
+    async def identify(self, transport: ByteTransport) -> TargetInfo:
+        del transport
+        return TargetInfo(backend=self.name, chip_name="TEST", flash_size=1024)
+
+    def validate(self, target: TargetInfo, image: FirmwareImage, *, force: bool = False) -> None:
+        del target, image, force
+
+    async def erase(
+        self, transport: ByteTransport, target: TargetInfo, image: FirmwareImage, *, mode: str = "full"
+    ) -> None:
+        del transport, target, image, mode
+
+    async def write(
+        self,
+        transport: ByteTransport,
+        target: TargetInfo,
+        image: FirmwareImage,
+        *,
+        on_progress: Any = None,
+    ) -> None:
+        del transport, target, image
+        if on_progress is not None:
+            on_progress(4, 4)
+
+    async def verify(self, transport: ByteTransport, target: TargetInfo, image: FirmwareImage) -> None:
+        del transport, target, image
+
+    async def reset(self, transport: ByteTransport, target: TargetInfo) -> None:
+        del transport, target
+        self.reset_called = True
+
+
+class _FakeAppProbe:
+    name: str = "fake_app"
+    default_baudrates: tuple[int, ...] = (115200,)
+
+    def __init__(self) -> None:
+        self.entered = False
+
+    async def probe(self, transport: ByteTransport) -> AppInfo | None:
+        del transport
+        return AppInfo(protocol="fake_app", version="1.0", bootloader_backend="dummy")
+
+    async def enter_bootloader(self, transport: ByteTransport) -> int | None:
+        del transport
+        self.entered = True
+        return None
+
+
+async def test_fallback_reset_and_session_multi_strategy_hardware_only() -> None:
+    invoked: list[str] = []
+
+    async def _first(_tx: ByteTransport) -> None:
+        invoked.append("generic")
+
+    async def _second(_tx: ByteTransport) -> None:
+        invoked.append("generic2")
+
+    s1 = CallbackReset(_first, name="generic")
+    s2 = CallbackReset(_second, name="generic2")
+    backend = _ConnectFailOnceBackend(fail_connects=1)
+    backends = BackendRegistry()
+    backends.register(backend)
+    img = FirmwareImage.from_bytes(b"\x01\x02\x03\x04", format=FirmwareFormat.RAW_BIN)
+
+    async with MemoryTransport() as tx:
+        session = FlashSession(tx, reset=[s1, s2], backends=backends)
+        assert isinstance(session.reset, FallbackReset)
+        result = await session.flash(img, backend="dummy", entry_mode="hardware_only")
+
+    assert invoked == ["generic", "generic2"]
+    assert backend.connect_attempts == 2
+    assert result.target.chip_name == "TEST"
+
+
+async def test_session_multi_strategy_auto_falls_back_to_app_probe() -> None:
+    invoked: list[str] = []
+
+    async def _first(_tx: ByteTransport) -> None:
+        invoked.append("s1")
+        raise BootloaderEntryError("s1 invoke failed")
+
+    async def _second(_tx: ByteTransport) -> None:
+        invoked.append("s2")
+
+    s1 = CallbackReset(_first, name="s1")
+    s2 = CallbackReset(_second, name="s2")
+    backend = _ConnectFailOnceBackend(fail_connects=1)
+    backends = BackendRegistry()
+    backends.register(backend)
+    probe = _FakeAppProbe()
+    probes = ProbeRegistry()
+    probes.register(probe)
+    img = FirmwareImage.from_bytes(b"\x01\x02\x03\x04", format=FirmwareFormat.RAW_BIN)
+
+    async with MemoryTransport() as tx:
+        session = FlashSession(tx, reset=[s1, s2], backends=backends, probes=probes)
+        result = await session.flash(img, backend="dummy", entry_mode="auto")
+
+    assert invoked == ["s1", "s2"]
+    assert probe.entered is True
+    assert result.probe is not None
+    assert result.probe.app.protocol == "fake_app"
+
+
+async def test_fallback_reset_validation_and_invoke() -> None:
+    with pytest.raises(ValueError, match="at least one"):
+        FallbackReset([])
+    async with MemoryTransport() as tx:
+        with pytest.raises(ValueError, match="must not be empty"):
+            FlashSession(tx, reset=[])
+
+    called: list[str] = []
+
+    async def _fail(_tx: ByteTransport) -> None:
+        called.append("fail")
+        raise BootloaderEntryError("nope")
+
+    async def _ok(_tx: ByteTransport) -> None:
+        called.append("ok")
+
+    fb = FallbackReset([CallbackReset(_fail, name="a"), CallbackReset(_ok, name="b")])
+    async with MemoryTransport() as tx:
+        await fb.invoke(tx)
+    assert called == ["fail", "ok"]
+
+
+def test_esp_reset_for_port_and_auto_reset(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    assert ESP_USB_JTAG_VID_PID == (0x303A, 0x1001)
+    real_dev = tmp_path / "ttyACM0"
+    real_dev.write_text("")
+    symlink_dev = tmp_path / "by-id-esp"
+    symlink_dev.symlink_to(real_dev)
+
+    fake_ports: Sequence[Any] = [
+        types.SimpleNamespace(device=str(real_dev), vid=0x303A, pid=0x1001),
+        types.SimpleNamespace(device="/dev/ttyUSB0", vid=0x10C4, pid=0xEA60),
+    ]
+    fake_list_ports = types.SimpleNamespace(comports=lambda: list(fake_ports))
+    fake_tools = types.SimpleNamespace(list_ports=fake_list_ports)
+    monkeypatch.setitem(sys.modules, "serial.tools", fake_tools)
+    monkeypatch.setitem(sys.modules, "serial.tools.list_ports", fake_list_ports)
+
+    assert isinstance(esp_reset_for_port(str(real_dev)), EspUsbJtagReset)
+    assert isinstance(esp_reset_for_port(symlink_dev), EspUsbJtagReset)
+    assert isinstance(esp_reset_for_port("/dev/ttyUSB0"), EspClassicReset)
+    assert isinstance(esp_reset_for_port("/dev/ttyUnknown"), EspClassicReset)
+
+    auto = EspAutoReset()
+    serial_jtag = SerialTransport(str(real_dev))
+    assert isinstance(auto.resolve(serial_jtag), EspUsbJtagReset)
+    wrapped = WireTapTransport(serial_jtag)
+    assert isinstance(auto.resolve(wrapped), EspUsbJtagReset)
+    serial_classic = SerialTransport("/dev/ttyUSB0")
+    assert isinstance(auto.resolve(serial_classic), EspClassicReset)
+
+
+async def test_esp_auto_reset_invokes_selected_strategy(monkeypatch: pytest.MonkeyPatch) -> None:
+    invoked: list[str] = []
+
+    class _MockJtag(EspUsbJtagReset):
+        async def invoke(self, transport: ByteTransport) -> None:
+            del transport
+            invoked.append("jtag")
+
+    class _MockClassic(EspClassicReset):
+        async def invoke(self, transport: ByteTransport) -> None:
+            del transport
+            invoked.append("classic")
+
+    fake_ports = [types.SimpleNamespace(device="/dev/ttyACM0", vid=0x303A, pid=0x1001)]
+    fake_list_ports = types.SimpleNamespace(comports=lambda: list(fake_ports))
+    monkeypatch.setitem(sys.modules, "serial.tools", types.SimpleNamespace(list_ports=fake_list_ports))
+    monkeypatch.setitem(sys.modules, "serial.tools.list_ports", fake_list_ports)
+
+    async with MemoryTransport() as tx:
+        await EspAutoReset("/dev/ttyACM0", usb_jtag=_MockJtag(), classic=_MockClassic()).invoke(tx)
+        await EspAutoReset("/dev/ttyUSB0", usb_jtag=_MockJtag(), classic=_MockClassic()).invoke(tx)
+
+    assert invoked == ["jtag", "classic"]
+
+
+def test_gpiochip_enumeration_propagates_eacces_instead_of_selecting_chip1(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import errno
+
+    from flashio.reset.gpio import find_gpio_lines_by_name
+
+    (tmp_path / "gpiochip0").touch()
+    (tmp_path / "gpiochip1").touch()
+
+    class _Chip:
+        def __init__(self, path: str) -> None:
+            if Path(path).name == "gpiochip0":
+                raise PermissionError(errno.EACCES, "Permission denied", path)
+            self._lines = {"cc_rst": 7, "cc_flsh": 8}
+
+        def __enter__(self) -> _Chip:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+        def get_info(self) -> Any:
+            return types.SimpleNamespace(label="cp210x")
+
+        def line_offset_from_id(self, name: str) -> int:
+            if name not in self._lines:
+                raise FileNotFoundError(errno.ENOENT, "No such line")
+            return self._lines[name]
+
+    fake_gpiod = types.SimpleNamespace(Chip=_Chip, request_lines=lambda **_kw: None)
+    monkeypatch.setitem(sys.modules, "gpiod", fake_gpiod)
+
+    with pytest.raises(BootloaderEntryError, match=r"Permission denied.*gpiochip0") as exc_info:
+        find_gpio_lines_by_name(("cc_rst", "cc_flsh"), dev_root=tmp_path)
+    assert isinstance(exc_info.value.__cause__, PermissionError)
+
+    with pytest.raises(BootloaderEntryError, match=r"Permission denied.*gpiochip0") as label_exc:
+        find_gpiochip_by_label("cp210x", dev_root=tmp_path)
+    assert isinstance(label_exc.value.__cause__, PermissionError)
+
+
+async def test_esp_auto_reset_to_app_releases_rts_on_cancellation() -> None:
+    strategy = EspAutoReset(classic=EspClassicReset(reset_delay_s=5.0, settle_delay_s=0.0))
+    async with MemoryTransport() as tx:
+        task = asyncio.create_task(strategy.reset_to_app(tx))
+        await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert tx.rts_history[-1] is False
+
+
+async def test_esp_auto_reset_and_fallback_additional_branches(monkeypatch: pytest.MonkeyPatch) -> None:
+    from flashio.errors import TransportError
+    from flashio.reset.dtr_rts import _port_matches
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert _port_matches("COM12", r"\\.\com12", r"\\.\com12") is True
+    assert _port_matches("COM12", "COM13", "COM13") is False
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    fake_lp = types.SimpleNamespace(comports=lambda: [types.SimpleNamespace(device=None, vid=0x303A, pid=0x1001)])
+    monkeypatch.setitem(sys.modules, "serial.tools", types.SimpleNamespace(list_ports=fake_lp))
+    monkeypatch.setitem(sys.modules, "serial.tools.list_ports", fake_lp)
+    assert isinstance(esp_reset_for_port("/dev/ttyACM0"), EspClassicReset)
+
+    monkeypatch.setitem(sys.modules, "serial.tools", None)
+    assert isinstance(esp_reset_for_port("/dev/ttyACM0"), EspClassicReset)
+
+    jtag_called = False
+
+    class _JtagStub(EspUsbJtagReset):
+        async def reset_to_app(self, transport: ByteTransport) -> None:
+            nonlocal jtag_called
+            del transport
+            jtag_called = True
+
+    auto_jtag = EspAutoReset(usb_jtag=_JtagStub())
+    monkeypatch.setattr(auto_jtag, "resolve", lambda _t=None: _JtagStub())
+    async with MemoryTransport() as tx:
+        await auto_jtag.reset_to_app(tx)
+    assert jtag_called is True
+
+    auto_classic = EspAutoReset(classic=EspClassicReset(reset_delay_s=0.0, settle_delay_s=0.005))
+    async with MemoryTransport() as tx:
+        await auto_classic.reset_to_app(tx)
+        assert tx.rts_history == [True, False]
+
+    with pytest.raises(BootloaderEntryError, match="SerialControl"):
+        await auto_classic.reset_to_app(object())  # type: ignore[arg-type]
+
+    class _ErrLinesTransport(MemoryTransport):
+        async def set_lines(self, *, dtr: bool | None = None, rts: bool | None = None) -> None:
+            _ = (dtr, rts)
+            raise TransportError("ioctl failed")
+
+    err_tx = _ErrLinesTransport()
+    await err_tx.open()
+    try:
+        with pytest.raises(BootloaderEntryError, match="ESP app reset failed"):
+            await auto_classic.reset_to_app(err_tx)
+    finally:
+        await err_tx.close(clear_lines=False)
+
+    async def _fail_one(_t: ByteTransport) -> None:
+        raise BootloaderEntryError("first failed")
+
+    async def _fail_two(_t: ByteTransport) -> None:
+        raise BootloaderEntryError("second failed")
+
+    fb = FallbackReset((CallbackReset(_fail_one), CallbackReset(_fail_two)))
+    async with MemoryTransport() as tx:
+        with pytest.raises(BootloaderEntryError, match="second failed"):
+            await fb.invoke(tx)

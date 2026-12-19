@@ -52,10 +52,6 @@ _MAX_TEXT_BUF_BYTES = 8192
 _LOGGER = logging.getLogger("flashio.backends.gecko")
 
 
-def _validate_positive_timeout(name: str, value: float) -> float:
-    return require_positive_float(value, name)
-
-
 class GeckoBackend:
     """Async Silicon Labs Gecko Bootloader (XMODEM-CRC / GBL) backend over :class:`ByteTransport`."""
 
@@ -70,9 +66,9 @@ class GeckoBackend:
         max_retries: int = 10,
         expected_profile: Efr32ChipSpec | None = None,
     ) -> None:
-        self._prompt_timeout = _validate_positive_timeout("prompt_timeout", prompt_timeout)
-        self._xmodem_timeout = _validate_positive_timeout("xmodem_timeout", xmodem_timeout)
-        self._upload_timeout = _validate_positive_timeout("upload_timeout", upload_timeout)
+        self._prompt_timeout = require_positive_float(prompt_timeout, "prompt_timeout")
+        self._xmodem_timeout = require_positive_float(xmodem_timeout, "xmodem_timeout")
+        self._upload_timeout = require_positive_float(upload_timeout, "upload_timeout")
         self._max_retries = require_positive_int(max_retries, "max_retries")
         self._expected_profile = expected_profile
         self._banners: WeakKeyDictionary[ByteTransport, GeckoBanner | None] = WeakKeyDictionary()
