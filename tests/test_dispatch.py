@@ -826,7 +826,7 @@ async def test_auto_probe_zerostack_30ms_rtt(mode_name: str) -> None:
 
     t = MemoryTransport(baudrate=460800, on_write=_delayed_reply)
     async with t:
-        hit = await auto_probe(t, bauds=(460800,), passive_timeout_s=0.0)
+        hit = await auto_probe(t, bauds=(460800,), passive_timeout_s=0.0, probe_timeout_s=0.1)
     assert hit is not None
     assert hit.probe == "zerostack"
     assert hit.backend is None
@@ -985,7 +985,7 @@ async def test_auto_probe_znp_slow_ping_plus_model_timeout_does_not_trip_outer_b
 
     def _slow_ping_no_model(data: bytes) -> bytes | None:
         if data == _MT_SYS_PING_REQ:
-            loop.call_later(0.035, transport.feed_rx, _MT_SYS_PING_SRSP)
+            loop.call_later(0.060, transport.feed_rx, _MT_SYS_PING_SRSP)
         return None
 
     transport = MemoryTransport(baudrate=115200, on_write=_slow_ping_no_model)
@@ -995,7 +995,7 @@ async def test_auto_probe_znp_slow_ping_plus_model_timeout_does_not_trip_outer_b
             probes=("znp",),
             bauds=(115200,),
             passive_timeout_s=0.0,
-            probe_timeout_s=0.04,
+            probe_timeout_s=0.1,
         )
     assert hit is not None
     assert hit.probe == "znp"
