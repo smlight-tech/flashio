@@ -854,3 +854,35 @@ async def test_flash_session_auto_mode_preserves_hw_reset_error_as_cause(fallbac
     cause = exc_info.value.__cause__
     assert isinstance(cause, BootloaderEntryError)
     assert "HTTP 401 authentication failed" in str(cause)
+
+
+async def test_flash_session_multi_strategy_connect_fallback() -> None:
+    """When first reset strategy's connect() fails with BootloaderEntryError, try next strategy."""
+    calls: list[str] = []
+
+    async def _first_reset(_t: ByteTransport) -> None:
+        calls.append("reset1")
+
+    async def _second_reset(_t: ByteTransport) -> None:
+        calls.append("reset2")
+
+    def _sync_on_second(tx: bytes) -> bytes | None:
+        if tx == b"SYNC":
+            return b"OK" if "reset2" in calls else b"NO"
+        return None
+
+    backends = BackendRegistry()
+    backends.register(_DummyBackend())
+    image = FirmwareImage.from_bytes(b"\x01\x02\x03\x04")
+
+    async with MemoryTransport(on_write=_sync_on_second) as transport:
+        session = FlashSession(
+            transport,
+            reset=(CallbackReset(_first_reset), CallbackReset(_second_reset)),
+            probes=ProbeRegistry(),
+            backends=backends,
+        )
+        res = await session.flash(image, backend="dummy", entry_mode="hardware_only")
+
+    assert calls == ["reset1", "reset2"]
+    assert res.verified is True

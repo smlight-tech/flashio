@@ -1000,3 +1000,92 @@ async def test_auto_probe_znp_slow_ping_plus_model_timeout_does_not_trip_outer_b
     assert hit is not None
     assert hit.probe == "znp"
     assert hit.backend == "sbl"
+
+
+async def test_dispatch_edge_branches_sniff_timeout_and_baud_restore_errors(isolated_dispatch: None) -> None:
+    import asyncio
+
+    from flashio.errors import TransportError
+    from flashio.transport import wire_tap
+
+    _ = isolated_dispatch
+
+    register_probe("solo_probe", lambda: _DummyProbe(name="solo_probe", backend_name=""))
+    register_backend("solo_backend", _DummyBackend, default_probes=("solo_probe",))
+    inferred = dispatch._infer_backend_name(AppInfo(protocol="solo_probe"), "solo_probe", ())
+    assert inferred == "solo_backend"
+
+    async with MemoryTransport(baudrate=115200) as tx_eof:
+        tx_eof.feed_eof()
+        assert await dispatch._passive_gecko_sniff(tx_eof, timeout_s=0.05, baudrate=115200) is None
+
+    async with MemoryTransport(baudrate=115200) as tx_big:
+        tx_big.feed_rx(b"A" * 9000 + b"\r\nGecko Bootloader v2.05.00\r\nBL > ")
+        hit = await dispatch._passive_gecko_sniff(tx_big, timeout_s=0.1, baudrate=115200)
+        assert hit is not None and hit.backend == "gecko"
+
+    class _OsErrTransport(MemoryTransport):
+        async def read(self, n: int = -1, *, timeout: float | None = None) -> bytes:
+            _ = (n, timeout)
+            raise OSError("usb dropped")
+
+    async with _OsErrTransport(baudrate=115200) as tx_oserr:
+        with pytest.raises(TransportError, match="passive Gecko sniff"):
+            await dispatch._passive_gecko_sniff(tx_oserr, timeout_s=0.05, baudrate=115200)
+
+    wrapped_rfc = wire_tap(SerialTransport("rfc2217://127.0.0.1:2217"))
+    assert dispatch._is_network_transport(wrapped_rfc) is True
+
+    class _HungProbe(_DummyProbe):
+        async def probe(self, transport: ByteTransport) -> AppInfo | None:
+            del transport
+            await asyncio.sleep(5.0)
+            return None
+
+    register_probe("hung_probe", lambda: _HungProbe(name="hung_probe"))
+    async with MemoryTransport(baudrate=115200) as tx_hung:
+        assert (
+            await auto_probe(
+                tx_hung,
+                probes=("hung_probe",),
+                bauds=(115200,),
+                passive_timeout_s=0.0,
+                probe_timeout_s=0.01,
+            )
+            is None
+        )
+
+    class _FailRestoreTransport(MemoryTransport):
+        def __init__(self, *, fail_read: bool) -> None:
+            super().__init__(baudrate=57600)
+            self._fail_read = fail_read
+
+        async def read(self, n: int = -1, *, timeout: float | None = None) -> bytes:
+            if self._fail_read and self.baudrate == 460800:
+                raise TransportError("primary read error")
+            return await super().read(n, timeout=timeout)
+
+        async def set_baudrate(self, baudrate: int) -> None:
+            if baudrate == 57600 and self.baudrate != 57600:
+                raise TransportError("restore failed")
+            await super().set_baudrate(baudrate)
+
+    async with _FailRestoreTransport(fail_read=False) as tx_miss_restore:
+        with pytest.raises(TransportError, match="restore failed"):
+            await auto_probe(
+                tx_miss_restore,
+                probes=("znp",),
+                bauds=(460800,),
+                passive_timeout_s=0.0,
+                probe_timeout_s=0.01,
+            )
+
+    async with _FailRestoreTransport(fail_read=True) as tx_err_restore:
+        with pytest.raises(TransportError, match="primary read error"):
+            await auto_probe(
+                tx_err_restore,
+                probes=("znp",),
+                bauds=(460800,),
+                passive_timeout_s=0.0,
+                probe_timeout_s=0.01,
+            )

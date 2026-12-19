@@ -994,3 +994,234 @@ async def test_serial_aexit_preserves_primary_exception_on_close_error(monkeypat
     with pytest.raises(RuntimeError, match="primary failure"):
         async with tx:
             raise RuntimeError("primary failure")
+
+
+async def test_serial_open_close_and_release_pulse_error_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import contextlib
+    import errno
+    import socket
+
+    from flashio.transport.tcp import _configure_keepalive_timers
+
+    for fail_pin in ("rts", "dtr"):
+        closed_flag = False
+
+        class _FailPinSerial:
+            def __init__(self, _pin: str = fail_pin) -> None:
+                self._pin = _pin
+                self.port = ""
+                self.baudrate = 115200
+                self.rtscts = False
+                self.xonxoff = False
+                self.timeout = 0
+
+            def open(self) -> None:
+                return None
+
+            def close(self) -> None:
+                nonlocal closed_flag
+                closed_flag = True
+
+            @property
+            def rts(self) -> bool:
+                return False
+
+            @rts.setter
+            def rts(self, _val: bool) -> None:
+                if self._pin == "rts":
+                    raise OSError(errno.EIO, "rts ioctl failed")
+
+            @property
+            def dtr(self) -> bool:
+                return False
+
+            @dtr.setter
+            def dtr(self, _val: bool) -> None:
+                if self._pin == "dtr":
+                    raise OSError(errno.EIO, "dtr ioctl failed")
+
+        monkeypatch.setattr(sys, "platform", "linux")
+        fake_serial = types.SimpleNamespace(Serial=_FailPinSerial)
+        monkeypatch.setitem(sys.modules, "serial", fake_serial)
+        tx = SerialTransport("/dev/ttyFAKE", initial_rts=False, initial_dtr=False)
+        with pytest.raises(TransportError, match="Failed to open serial port"):
+            await tx.open()
+        assert closed_flag is True
+
+    attach_closed = False
+
+    class _OkSerial:
+        def close(self) -> None:
+            nonlocal attach_closed
+            attach_closed = True
+
+    async def _oserr_attach(*_a: object, **_kw: object) -> Any:
+        raise OSError("attach boom")
+
+    monkeypatch.setitem(sys.modules, "serial_asyncio_fast", types.SimpleNamespace(connection_for_serial=_oserr_attach))
+    tx_attach = SerialTransport("/dev/ttyFAKE")
+    monkeypatch.setattr(tx_attach, "_open_serial_instance", _OkSerial)
+    with pytest.raises(TransportError, match="Failed to attach serial transport"):
+        await tx_attach.open()
+    assert attach_closed is True
+
+    prior_closed = False
+
+    class _DummyTransport:
+        def __init__(self, proto: Any = None) -> None:
+            self._proto = proto
+
+        def is_closing(self) -> bool:
+            return True
+
+        def close(self) -> None:
+            if self._proto is not None:
+                self._proto.connection_lost(None)
+
+    async def _ok_attach(_loop: Any, proto_factory: Any, _ser: Any) -> Any:
+        proto = proto_factory()
+        return _DummyTransport(proto), proto
+
+    monkeypatch.setitem(sys.modules, "serial_asyncio_fast", types.SimpleNamespace(connection_for_serial=_ok_attach))
+    tx_reopen = SerialTransport("/dev/ttyFAKE")
+    monkeypatch.setattr(tx_reopen, "_open_serial_instance", _OkSerial)
+    old_stack = contextlib.ExitStack()
+
+    def _mark_closed() -> None:
+        nonlocal prior_closed
+        prior_closed = True
+
+    old_stack.callback(_mark_closed)
+    tx_reopen._timer_stack = old_stack
+    tx_reopen._transport = _DummyTransport()
+    await tx_reopen.open()
+    assert prior_closed is True
+    await tx_reopen.close(clear_lines=False)
+
+    aborted = False
+
+    class _EioDtrDev:
+        rts = True
+
+        @property
+        def dtr(self) -> bool:
+            return True
+
+        @dtr.setter
+        def dtr(self, _v: bool) -> None:
+            raise OSError(errno.EIO, "dtr failed")
+
+    class _HangingTransport:
+        def __init__(self) -> None:
+            self.serial = _EioDtrDev()
+
+        def is_closing(self) -> bool:
+            return False
+
+        def close(self) -> None:
+            return None
+
+        def abort(self) -> None:
+            nonlocal aborted
+            aborted = True
+
+    import flashio.transport.serial as serial_mod
+
+    monkeypatch.setattr(serial_mod, "_CLOSE_TIMEOUT", 0.01)
+    tx_hang = SerialTransport("/dev/ttyFAKE")
+    tx_hang._protocol = _SerialRxProtocol(tx_hang._rx)
+    tx_hang._transport = _HangingTransport()
+    with pytest.raises(TransportError, match="Failed to clear serial control lines"):
+        await tx_hang.close(clear_lines=True)
+    assert aborted is True
+
+    line_ops: list[tuple[bool | None, bool | None]] = []
+
+    class _OpenPulseTransport(SerialTransport):
+        def __init__(self) -> None:
+            super().__init__("/dev/ttyFAKE")
+            self._transport = types.SimpleNamespace(is_closing=lambda: False)
+
+        async def set_lines(self, *, dtr: bool | None = None, rts: bool | None = None) -> None:
+            line_ops.append((dtr, rts))
+
+    tx_pulse = _OpenPulseTransport()
+    task = asyncio.create_task(tx_pulse.release_pulse(5.0))
+    await asyncio.sleep(0.02)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert line_ops[-1] == (False, False)
+
+    closed_ops: list[str] = []
+
+    class _PulseSerial:
+        port = ""
+        dtr = False
+        rts = False
+
+        def open(self) -> None:
+            closed_ops.append("open")
+
+        def close(self) -> None:
+            closed_ops.append("close")
+
+    monkeypatch.setitem(sys.modules, "serial", types.SimpleNamespace(Serial=_PulseSerial))
+    await SerialTransport("/dev/ttyFAKE").release_pulse(0.001)
+    assert closed_ops == ["open", "close"]
+
+    win_ioctls: list[tuple[int, Any]] = []
+
+    class _WinSock:
+        def ioctl(self, code: int, val: Any) -> None:
+            win_ioctls.append((code, val))
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(socket, "SIO_KEEPALIVE_VALS", 0x98000004, raising=False)
+    _configure_keepalive_timers(_WinSock())
+    assert len(win_ioctls) == 1
+
+    mac_opts: list[tuple[int, int, int]] = []
+
+    class _MacSock:
+        def setsockopt(self, level: int, opt: int, val: int) -> None:
+            mac_opts.append((level, opt, val))
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.delattr(socket, "TCP_KEEPIDLE", raising=False)
+    monkeypatch.setattr(socket, "TCP_KEEPALIVE", 0x10, raising=False)
+    _configure_keepalive_timers(_MacSock())
+    assert any(opt == 0x10 for _, opt, _ in mac_opts)
+
+
+async def test_tcp_open_timeout_and_oserror_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    loop = asyncio.get_running_loop()
+
+    async def _slow_connect(*_a: object, **_kw: object) -> Any:
+        await asyncio.sleep(1.0)
+
+    monkeypatch.setattr(loop, "create_connection", _slow_connect)
+    tx_timeout = TcpTransport("127.0.0.1", 6638, connect_retries=1, connect_timeout=0.02)
+    with pytest.raises(TransportError, match="Timed out connecting"):
+        await tx_timeout.open()
+
+    async def _unreach_connect(*_a: object, **_kw: object) -> Any:
+        raise OSError("network unreachable")
+
+    monkeypatch.setattr(loop, "create_connection", _unreach_connect)
+    tx_err = TcpTransport("127.0.0.1", 6638, connect_retries=2, connect_timeout=0.5)
+    with pytest.raises(TransportError, match="Failed to connect"):
+        await tx_err.open()
+
+    times = iter([0.0, 0.0, 0.05])
+    monkeypatch.setattr(loop, "time", lambda: next(times, 1.0))
+
+    async def _refused_immediately(*_a: object, **_kw: object) -> Any:
+        raise ConnectionRefusedError("refused")
+
+    monkeypatch.setattr(loop, "create_connection", _refused_immediately)
+    tx_ref = TcpTransport("127.0.0.1", 6638, connect_retries=3, retry_delay=0.1, connect_timeout=0.02)
+    with pytest.raises(TransportError, match="Failed to connect"):
+        await tx_ref.open()

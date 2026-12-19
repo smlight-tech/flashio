@@ -1610,3 +1610,67 @@ async def test_esp_auto_reset_to_app_releases_rts_on_cancellation() -> None:
         with pytest.raises(asyncio.CancelledError):
             await task
         assert tx.rts_history[-1] is False
+
+
+async def test_esp_auto_reset_and_fallback_additional_branches(monkeypatch: pytest.MonkeyPatch) -> None:
+    from flashio.errors import TransportError
+    from flashio.reset.dtr_rts import _port_matches
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert _port_matches("COM12", r"\\.\com12", r"\\.\com12") is True
+    assert _port_matches("COM12", "COM13", "COM13") is False
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    fake_lp = types.SimpleNamespace(comports=lambda: [types.SimpleNamespace(device=None, vid=0x303A, pid=0x1001)])
+    monkeypatch.setitem(sys.modules, "serial.tools", types.SimpleNamespace(list_ports=fake_lp))
+    monkeypatch.setitem(sys.modules, "serial.tools.list_ports", fake_lp)
+    assert isinstance(esp_reset_for_port("/dev/ttyACM0"), EspClassicReset)
+
+    monkeypatch.setitem(sys.modules, "serial.tools", None)
+    assert isinstance(esp_reset_for_port("/dev/ttyACM0"), EspClassicReset)
+
+    jtag_called = False
+
+    class _JtagStub(EspUsbJtagReset):
+        async def reset_to_app(self, transport: ByteTransport) -> None:
+            nonlocal jtag_called
+            del transport
+            jtag_called = True
+
+    auto_jtag = EspAutoReset(usb_jtag=_JtagStub())
+    monkeypatch.setattr(auto_jtag, "resolve", lambda _t=None: _JtagStub())
+    async with MemoryTransport() as tx:
+        await auto_jtag.reset_to_app(tx)
+    assert jtag_called is True
+
+    auto_classic = EspAutoReset(classic=EspClassicReset(reset_delay_s=0.0, settle_delay_s=0.005))
+    async with MemoryTransport() as tx:
+        await auto_classic.reset_to_app(tx)
+        assert tx.rts_history == [True, False]
+
+    with pytest.raises(BootloaderEntryError, match="SerialControl"):
+        await auto_classic.reset_to_app(object())  # type: ignore[arg-type]
+
+    class _ErrLinesTransport(MemoryTransport):
+        async def set_lines(self, *, dtr: bool | None = None, rts: bool | None = None) -> None:
+            _ = (dtr, rts)
+            raise TransportError("ioctl failed")
+
+    err_tx = _ErrLinesTransport()
+    await err_tx.open()
+    try:
+        with pytest.raises(BootloaderEntryError, match="ESP app reset failed"):
+            await auto_classic.reset_to_app(err_tx)
+    finally:
+        await err_tx.close(clear_lines=False)
+
+    async def _fail_one(_t: ByteTransport) -> None:
+        raise BootloaderEntryError("first failed")
+
+    async def _fail_two(_t: ByteTransport) -> None:
+        raise BootloaderEntryError("second failed")
+
+    fb = FallbackReset((CallbackReset(_fail_one), CallbackReset(_fail_two)))
+    async with MemoryTransport() as tx:
+        with pytest.raises(BootloaderEntryError, match="second failed"):
+            await fb.invoke(tx)

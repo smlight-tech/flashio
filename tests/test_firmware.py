@@ -149,3 +149,13 @@ def test_firmware_image_from_segments_and_aligned() -> None:
     elf_img = FirmwareImage.from_bytes(b"\x7fELF" + b"\x00" * 60)
     with pytest.raises(ImageError, match="ELF"):
         elf_img.aligned(1)
+
+    assert img.aligned(1) is img
+    empty_img = FirmwareImage.from_segments([])
+    assert empty_img.aligned(4) is empty_img
+    with pytest.raises(ImageError, match="fill byte"):
+        img.aligned(4, fill=256)
+    with pytest.raises(ImageError, match="max_gap"):
+        img.aligned(4, max_gap=-1)
+    with pytest.raises(ImageError, match="Expected ImageSegment"):
+        FirmwareImage.from_segments(["not-a-segment"])  # type: ignore[list-item]

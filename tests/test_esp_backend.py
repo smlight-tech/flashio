@@ -971,3 +971,40 @@ async def test_esp_read_flash_id_surfaces_spi1_restore_failure() -> None:
             await backend.identify(transport)
     # 5 RDID setup writes + both USER and USER2 restore writes must have been attempted.
     assert write_reg_count == 7
+
+
+async def test_esp_read_flash_id_preserves_primary_error_and_stub_reset_oserror() -> None:
+    sim = _FakeEspTarget(magic=0x00000009)
+    write_reg_count = 0
+    deframer = SlipDeframer()
+
+    def _fail_rdid_and_restore(tx: bytes) -> bytes | None:
+        nonlocal write_reg_count
+        for frame in deframer.feed(tx):
+            if len(frame) > 1 and frame[1] == int(EspCommand.WRITE_REG):
+                write_reg_count += 1
+                if write_reg_count >= 5:
+                    return _esp_resp(int(EspCommand.WRITE_REG), status=1, error=0x05)
+        return sim.feed(tx)
+
+    backend = EspBackend(sync_timeout=0.1, command_timeout=0.2)
+    async with MemoryTransport(on_write=_fail_rdid_and_restore) as tx:
+        await backend.connect(tx)
+        with pytest.raises(BootloaderEntryError, match="WRITE_REG"):
+            await backend.identify(tx)
+    assert write_reg_count == 7
+
+    from collections.abc import Buffer
+
+    from flashio.errors import TransportError
+
+    class _WriteOsErrTransport(MemoryTransport):
+        async def write(self, data: Buffer) -> None:
+            del data
+            raise OSError("serial disconnected")
+
+    backend_stub = EspBackend(sync_timeout=0.1, command_timeout=0.2)
+    async with _WriteOsErrTransport() as err_tx:
+        backend_stub._state(err_tx).stub_active = True
+        with pytest.raises(TransportError, match="RUN_USER_CODE"):
+            await backend_stub.reset(err_tx, TargetInfo(backend="esp", chip_name="ESP32-S3", flash_size=0x400000))

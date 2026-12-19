@@ -996,6 +996,27 @@ async def test_sbl_preserve_secondary_ieee_nor_flash_non_ff_image() -> None:
     assert sim._read_mem(CC2652P7.ieee_mac_flash_addr, 8) == expected_ieee_bytes
 
 
+async def test_sbl_preserve_secondary_ieee_uncovered_segment_restores_via_write_secondary_ieee() -> None:
+    """When image omits ieee_mac_flash_addr, write() restores secondary IEEE via write_secondary_ieee."""
+    secondary = 0x00124B00CAFEBABE
+    sim = _FakeSblTarget(CC2652P7, secondary_ieee=secondary)
+    image = _build_ti_ieee_image(CC2652P7, include_ieee_ff=False)
+
+    async with MemoryTransport(on_write=sim.feed) as tx:
+        session = open_session(tx, backend="sbl", coalesce_gap=0, preserve_secondary_ieee=True)
+        result = await session.flash(
+            image,
+            backend="sbl",
+            entry_mode="bootloader_only",
+            verify=True,
+            reset_after=True,
+        )
+
+    assert result.target.secondary_ieee == secondary
+    assert result.verified is True
+    assert sim._read_mem(CC2652P7.ieee_mac_flash_addr, 8) == struct.pack("<Q", secondary)
+
+
 async def test_sbl_preserve_secondary_ieee_skips_when_erased_or_none() -> None:
     for sec_val in (None, IEEE_ERASED):
         target_sim = _MiniSblTarget(CC2652P7, secondary_ieee=sec_val)
