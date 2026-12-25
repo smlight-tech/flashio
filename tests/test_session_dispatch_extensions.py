@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import struct
 import zlib
 from typing import cast
@@ -22,6 +23,12 @@ from wirespec.backup import (
     encode_backup_record,
 )
 from wirespec.efr32 import EFR32MG24_1024K, Gbl3TagId
+from wirespec.esp import (
+    ESP32,
+    ESP32_S3,
+    ESP_IMAGE_CHECKSUM_SEED,
+    ESP_IMAGE_MAGIC,
+)
 from wirespec.mt import MtDeframer, MtStatus, MtSubsystem, MtSysCommand, MtType, encode_mt_frame, mt_cmd0
 from wirespec.sbl_f2 import CC2652P7
 
@@ -268,6 +275,36 @@ def _make_valid_gbl3(app_addr: int) -> bytes:
     return bytes(body)
 
 
+def _make_valid_esp_app(payload: bytes, *, chip_id: int) -> bytes:
+    header = struct.pack(
+        "<BBBBIB3sHBHH4sB",
+        ESP_IMAGE_MAGIC,
+        1,
+        0x02,
+        0x20,
+        0x40378000,
+        0xEE,
+        b"\x00\x00\x00",
+        chip_id,
+        0,
+        0,
+        0,
+        b"\x00\x00\x00\x00",
+        1,
+    )
+    body = bytearray(header)
+    body.extend(struct.pack("<II", 0x3FC88000, len(payload)))
+    body.extend(payload)
+    checksum = ESP_IMAGE_CHECKSUM_SEED
+    for byte in payload:
+        checksum ^= byte
+    end_after_checksum = ((len(body) // 16) + 1) * 16
+    body.extend(b"\x00" * (end_after_checksum - 1 - len(body)))
+    body.append(checksum)
+    body.extend(hashlib.sha256(body).digest())
+    return bytes(body)
+
+
 def test_validate_firmware_across_backends_and_formats() -> None:
     # 1. Gecko GBL3 happy path & wrong format rejection.
     gbl = _make_valid_gbl3(0x08006000)
@@ -292,6 +329,14 @@ def test_validate_firmware_across_backends_and_formats() -> None:
 
     # Pre-built FirmwareImage passes directly through validate_firmware.
     assert validate_firmware(sbl_img, backend="sbl", profile=CC2652P7, coalesce_gap=0) is sbl_img
+
+    # ESP application images are checked against the selected ESP chip profile.
+    esp_app = _make_valid_esp_app(b"\x11\x22\x33\x44", chip_id=ESP32_S3.image_chip_id)
+    esp_img = validate_firmware(esp_app, backend="esp", profile=ESP32_S3)
+    assert esp_img.format is FirmwareFormat.ESP_APP
+    wrong_esp_app = _make_valid_esp_app(b"\x11\x22\x33\x44", chip_id=ESP32.image_chip_id)
+    with pytest.raises(ImageValidationError, match="does not match target"):
+        validate_firmware(wrong_esp_app, backend="esp", profile=ESP32_S3)
 
     # Empty IHEX (EOF only) rejected with ImageError.
     with pytest.raises(ImageError, match="no data records"):

@@ -10,9 +10,10 @@ import logging
 import os
 from collections.abc import Buffer, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, cast
 
 from wirespec import FirmwareFormat, SiliconProfile, detect_format
+from wirespec.esp import EspChipSpec, EspSpecError, esp_chip_by_name
 from wirespec.xmodem import has_gecko_prompt, parse_gecko_banner
 
 from flashio._validation import require_non_negative_float, require_positive_float
@@ -20,7 +21,7 @@ from flashio.backends.base import BackendRegistry, BootloaderBackend
 from flashio.backends.esp import EspBackend
 from flashio.backends.gecko import GeckoBackend
 from flashio.backends.sbl import SblBackend
-from flashio.errors import ImageError, TransportError
+from flashio.errors import ImageError, ImageValidationError, TransportError
 from flashio.events import AppInfo, TargetInfo
 from flashio.firmware import FirmwareImage
 from flashio.probes.base import AppProbe, ProbeRegistry
@@ -180,21 +181,29 @@ def create_backend(backend: str, **backend_kwargs: Any) -> BootloaderBackend:
     return entry.factory(**backend_kwargs)
 
 
+def _resolve_esp_chip(profile: SiliconProfile | EspChipSpec) -> EspChipSpec:
+    try:
+        return esp_chip_by_name(profile.name)
+    except EspSpecError as err:
+        raise ImageValidationError(f"Unsupported ESP profile {profile.name!r}: {err}") from err
+
+
 def validate_firmware(
     data: Buffer | FirmwareImage,
     *,
     backend: str,
-    profile: SiliconProfile,
+    profile: SiliconProfile | EspChipSpec,
     allow_raw: bool = False,
     require_eof: bool = True,
     base_address: int = 0,
     force: bool = False,
     **backend_kwargs: Any,
 ) -> FirmwareImage:
-    """Parse (if raw bytes) and pre-flight validate firmware against *backend* and *profile*.
+    """Parse firmware bytes and validate the image for a backend and silicon profile.
 
-    Raises :class:`~flashio.errors.ImageError` for malformed or unsupported container formats,
-    and :class:`~flashio.errors.ImageValidationError` when backend silicon/memory/CCFG checks fail.
+    Raises:
+        ImageError: The container is malformed or unsupported by the selected backend.
+        ImageValidationError: The image conflicts with the target profile or memory layout.
     """
     entry = get_backend_entry(backend)
 
@@ -222,8 +231,9 @@ def validate_firmware(
     expected_target = TargetInfo(
         backend=backend,
         chip_name=profile.name,
-        flash_size=profile.flash_size,
-        profile=profile,
+        flash_size=getattr(profile, "flash_size", 0),
+        profile=None if backend == "esp" else cast(SiliconProfile, profile),
+        metadata=({"chip_id": f"0x{_resolve_esp_chip(profile).image_chip_id:04X}"} if backend == "esp" else {}),
     )
     driver = entry.factory(**backend_kwargs)
     driver.validate(expected_target, image, force=force)
