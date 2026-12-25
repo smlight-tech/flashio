@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import binascii
 import logging
-from collections.abc import Buffer
+from collections.abc import Buffer, Sequence
 
 from wirespec import FirmwareFormat
 from wirespec.sbl import (
@@ -104,21 +104,39 @@ class SblBackend:
         expected_bl_pin: int | None = None,
         expected_bl_level: int | None = None,
         preserve_secondary_ieee: bool = False,
+        preserve_ranges: Sequence[tuple[int, int]] = (),
+        skip_unchanged_ccfg_sector: bool = False,
     ) -> None:
         self._sync_timeout = require_positive_float(sync_timeout, "sync_timeout")
         self._ack_timeout = require_positive_float(ack_timeout, "ack_timeout")
         self._response_timeout = require_positive_float(response_timeout, "response_timeout")
         self._erase_timeout = require_positive_float(erase_timeout, "erase_timeout")
         self._coalesce_gap = require_non_negative_int(coalesce_gap, "coalesce_gap")
+
         if isinstance(expected_bl_pin, bool):
             raise ValueError(f"expected_bl_pin must be an integer or None, got {expected_bl_pin!r}")
         if isinstance(expected_bl_level, bool):
             raise ValueError(f"expected_bl_level must be an integer or None, got {expected_bl_level!r}")
-        if not isinstance(preserve_secondary_ieee, bool):
-            raise ValueError(f"preserve_secondary_ieee must be a bool, got {preserve_secondary_ieee!r}")
         self._expected_bl_pin = expected_bl_pin
         self._expected_bl_level = expected_bl_level
+
+        if not isinstance(preserve_secondary_ieee, bool):
+            raise ValueError(f"preserve_secondary_ieee must be a bool, got {preserve_secondary_ieee!r}")
+        if not isinstance(skip_unchanged_ccfg_sector, bool):
+            raise ValueError(f"skip_unchanged_ccfg_sector must be a bool, got {skip_unchanged_ccfg_sector!r}")
         self._preserve_secondary_ieee = preserve_secondary_ieee
+        self._skip_unchanged_ccfg_sector = skip_unchanged_ccfg_sector
+
+        validated_ranges: list[tuple[int, int]] = []
+        for start, end in preserve_ranges:
+            require_non_negative_int(start, "preserve_ranges start")
+            require_non_negative_int(end, "preserve_ranges end")
+            if start >= end:
+                raise ValueError(f"preserve_ranges entry must satisfy start < end, got (0x{start:X}, 0x{end:X})")
+            validated_ranges.append((start, end))
+        self._preserve_ranges: tuple[tuple[int, int], ...] = tuple(sorted(validated_ranges))
+
+        self._skipped_ccfg_range: tuple[int, int] | None = None
 
     @staticmethod
     def decode_target_cpuid(raw: Buffer | int) -> CpuId:
@@ -606,6 +624,8 @@ class SblBackend:
                 f"SblBackend requires a TiChipSpec profile for CCFG validation, got {type(target.profile).__name__}"
             )
 
+        self._validated_preserve_ranges(target.profile)
+
         if force:
             return
 
@@ -643,6 +663,86 @@ class SblBackend:
         except CcfgValidationError as err:
             raise ImageValidationError(str(err)) from err
 
+    def _validated_preserve_ranges(self, spec: TiChipSpec) -> tuple[tuple[int, int], ...]:
+        page_size = spec.page_size
+        for start, end in self._preserve_ranges:
+            if (start % page_size) != 0 or (end % page_size) != 0:
+                raise ValueError(
+                    f"preserve_ranges (0x{start:X}, 0x{end:X}) must be aligned to {spec.name} page_size 0x{page_size:X}"
+                )
+        return self._preserve_ranges
+
+    @staticmethod
+    def _subtract_ranges(
+        segments: Sequence[ImageSegment],
+        ranges: Sequence[tuple[int, int]],
+    ) -> tuple[ImageSegment, ...]:
+        out: list[ImageSegment] = []
+        for seg in segments:
+            cursor = seg.address
+            seg_end = seg.end
+
+            for r_start, r_end in ranges:
+                if r_end <= cursor:
+                    continue
+                if r_start >= seg_end:
+                    break
+                if r_start > cursor:
+                    out.append(ImageSegment(cursor, seg.data[cursor - seg.address : r_start - seg.address]))
+                cursor = max(cursor, min(seg_end, r_end))
+
+            if cursor < seg_end:
+                out.append(ImageSegment(cursor, seg.data[cursor - seg.address : seg_end - seg.address]))
+
+        return tuple(out)
+
+    def _effective_segments(self, image: FirmwareImage, target: TargetInfo) -> tuple[ImageSegment, ...]:
+        segments = image.segments(max_gap=self._coalesce_gap, fill=0xFF)
+        if not self._preserve_ranges:
+            return segments
+
+        if not isinstance(target.profile, TiChipSpec):
+            raise UnsupportedTargetError(
+                f"SblBackend preserve_ranges requires a TiChipSpec profile (target={target.chip_name!r})"
+            )
+
+        ranges = self._validated_preserve_ranges(target.profile)
+        return self._subtract_ranges(segments, ranges)
+
+    @staticmethod
+    def _ccfg_sector_range(spec: TiChipSpec) -> tuple[int, int]:
+        if spec.m33:
+            return spec.ccfg_base, spec.ccfg_base + spec.ccfg_size
+        return spec.flash_size - spec.page_size, spec.flash_size
+
+    @staticmethod
+    def _build_sector_image(
+        segments: Sequence[ImageSegment],
+        sector_start: int,
+        sector_end: int,
+        preserved: tuple[int, bytes] | None,
+    ) -> bytes:
+        buf = bytearray(b"\xff" * (sector_end - sector_start))
+
+        for seg in segments:
+            ov_start = max(seg.address, sector_start)
+            ov_end = min(seg.end, sector_end)
+            if ov_start < ov_end:
+                buf[ov_start - sector_start : ov_end - sector_start] = seg.data[
+                    ov_start - seg.address : ov_end - seg.address
+                ]
+
+        if preserved is not None:
+            ieee_addr, ieee_bytes = preserved
+            ov_start = max(ieee_addr, sector_start)
+            ov_end = min(ieee_addr + len(ieee_bytes), sector_end)
+            if ov_start < ov_end:
+                buf[ov_start - sector_start : ov_end - sector_start] = ieee_bytes[
+                    ov_start - ieee_addr : ov_end - ieee_addr
+                ]
+
+        return bytes(buf)
+
     async def erase(
         self,
         transport: ByteTransport,
@@ -656,9 +756,12 @@ class SblBackend:
         - ``"full"``: erases the main flash bank (plus the separate CCFG sector on Cortex-M33).
         - ``"image"``: erases only the flash sectors touched by ``image`` segments (preserving NVM/NVS).
         """
+        self._skipped_ccfg_range = None
         if mode not in ("full", "image"):
             raise ValueError(f"Unsupported erase mode: {mode!r}")
         if mode == "full":
+            if self._preserve_ranges:
+                raise ValueError("preserve_ranges requires erase='image' (incompatible with erase='full')")
             _LOGGER.debug("Erasing main flash bank on %s", target.chip_name)
             await self.bank_erase(transport)
             if isinstance(target.profile, TiChipSpec) and target.profile.m33:
@@ -666,13 +769,13 @@ class SblBackend:
                 await self.sector_erase(transport, target.profile.ccfg_base)
             return
 
-        segments = image.segments(max_gap=self._coalesce_gap, fill=0xFF)
-        if not segments:
-            raise ImageValidationError("Firmware image is empty")
         if not isinstance(target.profile, TiChipSpec):
             raise UnsupportedTargetError(
                 f"SblBackend image erase requires a TiChipSpec profile (target={target.chip_name!r})"
             )
+        segments = self._effective_segments(image, target)
+        if not segments:
+            raise ImageValidationError("Firmware image is empty")
         page_size = target.profile.page_size
         sectors: set[int] = set()
         for seg in segments:
@@ -682,6 +785,20 @@ class SblBackend:
             while addr <= last_sector:
                 sectors.add(addr)
                 addr += page_size
+
+        if self._skip_unchanged_ccfg_sector:
+            ccfg_start, ccfg_end = self._ccfg_sector_range(target.profile)
+            if ccfg_start in sectors:
+                expected_sector = self._build_sector_image(
+                    segments, ccfg_start, ccfg_end, self._preserved_secondary_ieee(target)
+                )
+                expected_crc = binascii.crc32(expected_sector) & 0xFFFFFFFF
+                target_crc = await self.crc32(transport, ccfg_start, ccfg_end - ccfg_start)
+                if target_crc == expected_crc:
+                    _LOGGER.debug("Skipping unchanged CCFG/FLASH_LAST sector at 0x%08X", ccfg_start)
+                    sectors.discard(ccfg_start)
+                    self._skipped_ccfg_range = (ccfg_start, ccfg_end)
+
         sorted_sectors = sorted(sectors)
         _LOGGER.debug(
             "Erasing %d image sector(s) on %s (page_size=%d)",
@@ -732,12 +849,15 @@ class SblBackend:
         on_progress: WriteProgressCallback | None = None,
     ) -> None:
         """Program all coalesced segments into target flash."""
-        segments = image.segments(max_gap=self._coalesce_gap, fill=0xFF)
+        skipped = self._skipped_ccfg_range
+        self._skipped_ccfg_range = None
+        segments = self._effective_segments(image, target)
         if not segments:
             raise ImageValidationError("Firmware image is empty")
 
+        write_segments = self._subtract_ranges(segments, (skipped,)) if skipped is not None else segments
         preserved = self._preserved_secondary_ieee(target)
-        total_bytes = sum(seg.size for seg in segments)
+        total_bytes = sum(seg.size for seg in write_segments)
         last_reported = -1
 
         def _report(current: int, total: int) -> None:
@@ -750,7 +870,7 @@ class SblBackend:
 
         written_offset = 0
         ieee_covered_bytes = 0
-        for seg in segments:
+        for seg in write_segments:
             seg_data, overlap_len = self._patch_secondary_ieee_segment(seg, preserved)
             ieee_covered_bytes += overlap_len
             await self.write_memory(
@@ -766,6 +886,8 @@ class SblBackend:
         if preserved is not None:
             ieee_addr, expected_ieee = preserved
             assert target.secondary_ieee is not None
+            if skipped is not None and skipped[0] <= ieee_addr and ieee_addr + len(expected_ieee) <= skipped[1]:
+                ieee_covered_bytes = len(expected_ieee)
             if ieee_covered_bytes < len(expected_ieee):
                 current_ieee = await self.read_memory(transport, ieee_addr, len(expected_ieee))
                 if current_ieee != expected_ieee:
@@ -786,7 +908,7 @@ class SblBackend:
 
     async def verify(self, transport: ByteTransport, target: TargetInfo, image: FirmwareImage) -> None:
         """Verify each coalesced segment via ``COMMAND_CRC32`` with short-segment read-back fallback."""
-        segments = image.segments(max_gap=self._coalesce_gap, fill=0xFF)
+        segments = self._effective_segments(image, target)
         if not segments:
             raise ImageValidationError("Firmware image is empty")
 

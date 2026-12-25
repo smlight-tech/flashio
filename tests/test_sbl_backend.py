@@ -20,6 +20,7 @@ from wirespec.sbl_f2 import (
     CC1354P10,
     CC2652P,
     CC2652P7,
+    CC2674P10,
     CPU_SCB_CPUID_ADDR,
     IEEE_ERASED,
     SBL_CRC32_MIN_BYTES,
@@ -98,6 +99,7 @@ class _FakeSblTarget:
         self.erased_sectors: list[int] = []
         self._erased_sector_set: set[int] = set()
         self.download_calls: list[tuple[int, int]] = []
+        self.crc_calls: list[tuple[int, int]] = []
         self.reset_called = False
 
         self._last_status = int(SblStatus.SUCCESS)
@@ -253,6 +255,7 @@ class _FakeSblTarget:
 
         if cmd == SblCommand.CRC32:
             addr, size, _repeat = struct.unpack(">III", body)
+            self.crc_calls.append((addr, size))
             if self.short_crc_sentinel and size < SBL_CRC32_MIN_BYTES:
                 crc = SBL_CRC32_SHORT_SENTINEL
             else:
@@ -1072,3 +1075,266 @@ async def test_sbl_read_memory_progress_head_words_tail() -> None:
         (261, 263),
         (263, 263),
     ]
+
+
+def _make_cc2652p_ccfg_tail() -> bytes:
+    ccfg = bytearray(b"\xff" * 0x58)
+    bl_config = (BL_ENABLE_VALUE << 24) | (0 << 16) | (15 << 8) | BL_ENABLE_VALUE
+    ccfg[0x57FD8 - 0x57FA8 : 0x57FDC - 0x57FA8] = struct.pack("<I", bl_config)
+    ccfg[0x57FDC - 0x57FA8 : 0x57FE0 - 0x57FA8] = struct.pack("<I", 0xFFFFFFFF)
+    ccfg[0x57FEC - 0x57FA8 : 0x57FF0 - 0x57FA8] = struct.pack("<I", 0x00000000)
+    for addr in CC2652P.write_protect_addrs:
+        ccfg[addr - 0x57FA8 : addr - 0x57FA8 + 4] = struct.pack("<I", 0xFFFFFFFF)
+    return bytes(ccfg)
+
+
+async def test_cc2652p_split_hex_with_flash_last_code_preserves_nvocmp() -> None:
+    sim = _FakeSblTarget(CC2652P, secondary_ieee=None)
+    nv_start, nv_end = 0x4C000, 0x56000
+    for addr in range(nv_start, nv_end, 0x2000):
+        sim._flash[addr] = 0x5A
+
+    app_code = b"\x11\x22\x33\x44" * 64
+    flash_last_code = bytes((i * 13 + 3) & 0xFF for i in range(0x100))
+    ccfg_tail = _make_cc2652p_ccfg_tail()
+
+    sh = SparseHex()
+    sh.put_bytes(0x00000, app_code)
+    sh.put_bytes(0x4A000, b"\xaa\xbb\xcc\xdd" * 16)
+    sh.put_bytes(0x56000, flash_last_code)
+    sh.put_bytes(0x57FA8, ccfg_tail)
+    image = FirmwareImage.from_bytes(sh.to_bytes())
+
+    async with MemoryTransport(on_write=sim.feed) as tx:
+        session = open_session(tx, backend="sbl", coalesce_gap=0)
+        result = await session.flash(
+            image,
+            backend="sbl",
+            entry_mode="bootloader_only",
+            erase="image",
+            verify=True,
+            reset_after=True,
+        )
+
+    assert result.verified is True
+    assert sim.erased_bank is False
+    assert sim.erased_sectors == [0x00000, 0x4A000, 0x56000]
+    assert all(not (nv_start <= s < nv_end) for s in sim.erased_sectors)
+    assert all(sim._flash[addr] == 0x5A for addr in range(nv_start, nv_end, 0x2000))
+    assert sim._read_mem(0x56000, len(flash_last_code)) == flash_last_code
+    assert sim._read_mem(0x57FA8, len(ccfg_tail)) == ccfg_tail
+
+
+async def test_cc2652p_contiguous_bin_with_preserve_ranges_skips_nvocmp() -> None:
+    sim = _FakeSblTarget(CC2652P, secondary_ieee=None)
+    nv_start, nv_end = 0x4C000, 0x56000
+    for addr in range(nv_start, nv_end, 0x2000):
+        sim._flash[addr] = 0x5A
+
+    raw = bytearray(b"\xff" * CC2652P.flash_size)
+    app_code = b"\xde\xad\xbe\xef" * 64
+    flash_last_code = bytes((i * 7 + 5) & 0xFF for i in range(0x100))
+    ccfg_tail = _make_cc2652p_ccfg_tail()
+    raw[0x00000 : len(app_code)] = app_code
+    raw[0x56000 : 0x56000 + len(flash_last_code)] = flash_last_code
+    raw[0x57FA8 : 0x57FA8 + len(ccfg_tail)] = ccfg_tail
+    image = FirmwareImage.from_bytes(bytes(raw), format=FirmwareFormat.RAW_BIN)
+
+    async with MemoryTransport(on_write=sim.feed) as tx:
+        session = open_session(tx, backend="sbl", preserve_ranges=((nv_start, nv_end),))
+        result = await session.flash(
+            image,
+            backend="sbl",
+            entry_mode="bootloader_only",
+            erase="image",
+            verify=True,
+            reset_after=True,
+        )
+
+    assert result.verified is True
+    assert sim.erased_bank is False
+    assert all(not (nv_start <= s < nv_end) for s in sim.erased_sectors)
+    assert 0x56000 in sim.erased_sectors
+    assert all(not (addr < nv_end and addr + size > nv_start) for addr, size in sim.download_calls)
+    assert all(sim._flash[addr] == 0x5A for addr in range(nv_start, nv_end, 0x2000))
+    assert sim.crc_calls == [(0x00000, 0x4C000), (0x56000, 0x2000)]
+    assert sim._read_mem(0x56000, len(flash_last_code)) == flash_last_code
+    assert sim._read_mem(0x57FA8, len(ccfg_tail)) == ccfg_tail
+
+
+async def test_cc2652p_conditional_flash_last_skip() -> None:
+    ccfg_tail = _make_cc2652p_ccfg_tail()
+    secondary = 0x00124B00CAFEBABE
+    sec_bytes = struct.pack("<Q", secondary)
+
+    # 1. Matching CRC32 on 0x56000..0x57FFF -> skip SECTOR_ERASE(0x56000) and writes to 0x56000..0x57FFF.
+    sim_match = _FakeSblTarget(CC2652P, secondary_ieee=secondary)
+    for addr in range(0x56000, 0x58000):
+        sim_match._flash[addr] = 0xFF
+    for i, b in enumerate(ccfg_tail):
+        sim_match._flash[0x57FA8 + i] = b
+    for i, b in enumerate(sec_bytes):
+        sim_match._flash[CC2652P.ieee_mac_flash_addr + i] = b
+
+    sh_match = SparseHex()
+    sh_match.put_bytes(0x00000, b"\x11\x22\x33\x44" * 32)
+    sh_match.put_bytes(0x57FA8, ccfg_tail)
+    img_match = FirmwareImage.from_bytes(sh_match.to_bytes())
+
+    async with MemoryTransport(on_write=sim_match.feed) as tx:
+        session = open_session(
+            tx,
+            backend="sbl",
+            coalesce_gap=0,
+            preserve_secondary_ieee=True,
+            skip_unchanged_ccfg_sector=True,
+        )
+        res = await session.flash(
+            img_match,
+            backend="sbl",
+            entry_mode="bootloader_only",
+            erase="image",
+            verify=True,
+            reset_after=True,
+        )
+
+    assert res.verified is True
+    assert 0x56000 not in sim_match.erased_sectors
+    assert all(addr + size <= 0x56000 for addr, size in sim_match.download_calls)
+    assert sim_match._read_mem(CC2652P.ieee_mac_flash_addr, 8) == sec_bytes
+
+    # 2. Incoming image has code in 0x56000..0x57FA7 -> CRC32 mismatches -> erase & program 0x56000.
+    sim_code = _FakeSblTarget(CC2652P, secondary_ieee=None)
+    for addr in range(0x56000, 0x58000):
+        sim_code._flash[addr] = 0xFF
+    for i, b in enumerate(ccfg_tail):
+        sim_code._flash[0x57FA8 + i] = b
+
+    flash_last_code = b"\xaa\x55\xaa\x55" * 16
+    sh_code = SparseHex()
+    sh_code.put_bytes(0x00000, b"\x11\x22\x33\x44" * 32)
+    sh_code.put_bytes(0x56000, flash_last_code)
+    sh_code.put_bytes(0x57FA8, ccfg_tail)
+    img_code = FirmwareImage.from_bytes(sh_code.to_bytes())
+
+    async with MemoryTransport(on_write=sim_code.feed) as tx:
+        session = open_session(tx, backend="sbl", coalesce_gap=0, skip_unchanged_ccfg_sector=True)
+        res = await session.flash(
+            img_code,
+            backend="sbl",
+            entry_mode="bootloader_only",
+            erase="image",
+            verify=True,
+            reset_after=True,
+        )
+
+    assert res.verified is True
+    assert 0x56000 in sim_code.erased_sectors
+    assert sim_code._read_mem(0x56000, len(flash_last_code)) == flash_last_code
+
+    # 3. Incoming image has all-0xFF in 0x56000..0x57FA7, but chip has stale code at 0x56000 -> erase & wipe.
+    sim_stale = _FakeSblTarget(CC2652P, secondary_ieee=None)
+    for addr in range(0x56000, 0x58000):
+        sim_stale._flash[addr] = 0xFF
+    for i, b in enumerate(b"\x99\x88\x77\x66" * 8):
+        sim_stale._flash[0x56000 + i] = b
+    for i, b in enumerate(ccfg_tail):
+        sim_stale._flash[0x57FA8 + i] = b
+
+    async with MemoryTransport(on_write=sim_stale.feed) as tx:
+        session = open_session(tx, backend="sbl", coalesce_gap=0, skip_unchanged_ccfg_sector=True)
+        res = await session.flash(
+            img_match,
+            backend="sbl",
+            entry_mode="bootloader_only",
+            erase="image",
+            verify=True,
+            reset_after=True,
+        )
+
+    assert res.verified is True
+    assert 0x56000 in sim_stale.erased_sectors
+    assert sim_stale._read_mem(0x56000, 32) == b"\xff" * 32
+
+
+async def test_sbl_preserve_ranges_validation_guards() -> None:
+    with pytest.raises(ValueError, match="start < end"):
+        SblBackend(preserve_ranges=((0x4C000, 0x4C000),))
+    with pytest.raises(ValueError, match="skip_unchanged_ccfg_sector"):
+        SblBackend(skip_unchanged_ccfg_sector=1)  # type: ignore[arg-type]
+
+    sim = _FakeSblTarget(CC2652P, secondary_ieee=None)
+    image = _build_valid_image(CC2652P)
+    async with MemoryTransport(on_write=sim.feed) as tx:
+        session = open_session(tx, backend="sbl", preserve_ranges=((0x4C100, 0x56000),))
+        with pytest.raises(ValueError, match="aligned to CC2652P page_size 0x2000"):
+            await session.flash(image, backend="sbl", entry_mode="bootloader_only", erase="image")
+
+    assert sim.erased_bank is False
+    assert sim.erased_sectors == []
+
+    # preserve_ranges with erase="full" must fail fast before issuing BANK_ERASE.
+    async with MemoryTransport(on_write=sim.feed) as tx:
+        session = open_session(tx, backend="sbl", preserve_ranges=((0x4C000, 0x56000),))
+        with pytest.raises(ValueError, match="preserve_ranges requires erase='image'"):
+            await session.flash(image, backend="sbl", entry_mode="bootloader_only", erase="full")
+
+    assert sim.erased_bank is False
+    assert sim.erased_sectors == []
+
+    # Split segments after a preserved range (exercises r_end <= cursor in _subtract_ranges).
+    backend = SblBackend(preserve_ranges=((0x4C000, 0x56000),))
+    target_info = TargetInfo(backend="sbl", chip_name="CC2652P", flash_size=CC2652P.flash_size, profile=CC2652P)
+    assert len(backend._effective_segments(image, target_info)) == 2
+
+    # preserve_ranges requires a TiChipSpec target profile.
+    no_profile = TargetInfo(backend="sbl", chip_name="UNKNOWN", flash_size=CC2652P.flash_size, profile=None)
+    with pytest.raises(UnsupportedTargetError, match="preserve_ranges requires a TiChipSpec"):
+        backend._effective_segments(image, no_profile)
+
+    # Empty effective segments in erase(mode="image") -> ImageValidationError.
+    full_preserve = SblBackend(preserve_ranges=((0x00000, CC2652P.flash_size),))
+    async with MemoryTransport() as tx:
+        with pytest.raises(ImageValidationError, match="Firmware image is empty"):
+            await full_preserve.erase(tx, target_info, image, mode="image")
+
+
+async def test_cc2674p10_m33_conditional_ccfg_sector_skip_with_secondary_ieee() -> None:
+    secondary = 0x00124B00CAFEBABE
+    sec_bytes = struct.pack("<Q", secondary)
+    sim = _FakeSblTarget(CC2674P10, secondary_ieee=secondary)
+    image = _build_valid_image(CC2674P10)
+
+    # Pre-populate the separate M33 CCFG sector (0x50000000..0x50000800) to match image + secondary IEEE.
+    ccfg_start = CC2674P10.ccfg_base
+    ccfg_end = ccfg_start + CC2674P10.ccfg_size
+    for addr in range(ccfg_start, ccfg_end):
+        sim._flash[addr] = 0xFF
+    for seg in image.segments():
+        if ccfg_start <= seg.address < ccfg_end:
+            for i, b in enumerate(seg.data):
+                sim._flash[seg.address + i] = b
+    for i, b in enumerate(sec_bytes):
+        sim._flash[CC2674P10.ieee_mac_flash_addr + i] = b
+
+    async with MemoryTransport(on_write=sim.feed) as tx:
+        session = open_session(
+            tx,
+            backend="sbl",
+            coalesce_gap=0,
+            preserve_secondary_ieee=True,
+            skip_unchanged_ccfg_sector=True,
+        )
+        res = await session.flash(
+            image,
+            backend="sbl",
+            entry_mode="bootloader_only",
+            erase="image",
+            verify=True,
+            reset_after=True,
+        )
+
+    assert res.verified is True
+    assert ccfg_start not in sim.erased_sectors
+    assert all(not (ccfg_start <= addr < ccfg_end) for addr, _ in sim.download_calls)
+    assert sim._read_mem(CC2674P10.ieee_mac_flash_addr, 8) == sec_bytes
