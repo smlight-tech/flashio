@@ -30,10 +30,11 @@ jobs:
     name: Cross-platform mypy (win32 & darwin)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: "3.13"
+          cache-dependency-glob: "pyproject.toml"
       - name: Install dependencies
         shell: bash
         run: uv sync --group dev
@@ -54,10 +55,11 @@ jobs:
         os: [windows-latest, macos-latest]
         python-version: ["3.12", "3.14"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: ${{ matrix.python-version }}
+          cache-dependency-glob: "pyproject.toml"
       - name: Install dependencies
         shell: bash
         run: uv sync --group dev

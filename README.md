@@ -54,6 +54,19 @@ Probes identify running application firmware and can trigger software bootloader
 - **`SlzbOsReset`** — networked SLZB-OS HTTP API bootloader entry and reset.
 - **`NoopReset`** — skip hardware reset (manual button press or software-only probe entry).
 
+### USB Serial Device Identity
+
+Read OS-exposed USB descriptor identity (VID/PID, serial number, manufacturer, and product/model string) across Linux sysfs, macOS/pyserial, and Windows (`DEVPKEY_Device_BusReportedDeviceDesc`):
+
+```python
+from flashio import read_usb_device_info, read_usb_product_name, usb_product_name
+
+info = read_usb_device_info("/dev/ttyUSB0")
+print(info.model)
+print(read_usb_product_name("COM7"))
+print(usb_product_name(0x10C4, 0xEA60, "0001", reported="SMLIGHT SLZB-07Mg24"))
+```
+
 ## Quick Start
 
 ### 1. Flash a TI Coordinator Over Serial (Async)
