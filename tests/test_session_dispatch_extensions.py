@@ -327,8 +327,18 @@ def test_validate_firmware_across_backends_and_formats() -> None:
     assert sbl_img.segments()[0].size == 4
     assert sbl_img.segments()[0].data == b"\x01\x02\x03\xff"
 
-    # Pre-built FirmwareImage passes directly through validate_firmware.
+    # Pre-built FirmwareImage enforces accepted_formats and segment alignment too.
     assert validate_firmware(sbl_img, backend="sbl", profile=CC2652P7, coalesce_gap=0) is sbl_img
+    unaligned_ihex_img = FirmwareImage.from_bytes(ihex_bytes, format=FirmwareFormat.IHEX)
+    aligned_from_img = validate_firmware(unaligned_ihex_img, backend="sbl", profile=CC2652P7, coalesce_gap=0)
+    assert aligned_from_img.segments()[0].size == 4
+    raw_bin_img = FirmwareImage.from_bytes(b"\xff" * 16, format=FirmwareFormat.RAW_BIN)
+    with pytest.raises(ImageError, match="Unsupported firmware format"):
+        validate_firmware(raw_bin_img, backend="sbl", profile=CC2652P7)
+    assert (
+        validate_firmware(raw_bin_img, backend="sbl", profile=CC2652P7, allow_raw=True, force=True, coalesce_gap=0)
+        is raw_bin_img
+    )
 
     # ESP application images are checked against the selected ESP chip profile.
     esp_app = _make_valid_esp_app(b"\x11\x22\x33\x44", chip_id=ESP32_S3.image_chip_id)
@@ -337,10 +347,15 @@ def test_validate_firmware_across_backends_and_formats() -> None:
     wrong_esp_app = _make_valid_esp_app(b"\x11\x22\x33\x44", chip_id=ESP32.image_chip_id)
     with pytest.raises(ImageValidationError, match="does not match target"):
         validate_firmware(wrong_esp_app, backend="esp", profile=ESP32_S3)
+    with pytest.raises(ImageValidationError, match="Unsupported ESP profile"):
+        validate_firmware(esp_app, backend="esp", profile=CC2652P7)
 
-    # Empty IHEX (EOF only) rejected with ImageError.
+    # Empty IHEX (EOF only) rejected with ImageError for both raw bytes and pre-built FirmwareImage.
     with pytest.raises(ImageError, match="no data records"):
         validate_firmware(b":00000001FF\n", backend="sbl", profile=CC2652P7)
+    empty_ihex_img = FirmwareImage.from_bytes(b":00000001FF\n", format=FirmwareFormat.IHEX)
+    with pytest.raises(ImageError, match="no data records"):
+        validate_firmware(empty_ihex_img, backend="sbl", profile=CC2652P7)
 
     # Raw .bin rejected unless allow_raw=True.
     raw_bin = b"\xff" * 16

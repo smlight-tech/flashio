@@ -206,16 +206,24 @@ def validate_firmware(
         ImageValidationError: The image conflicts with the target profile or memory layout.
     """
     entry = get_backend_entry(backend)
+    allowed = entry.accepted_formats
+    if allow_raw and FirmwareFormat.RAW_BIN not in allowed:
+        allowed = (*allowed, FirmwareFormat.RAW_BIN)
 
     if isinstance(data, FirmwareImage):
-        image = data
+        fmt = data.format
+        if allowed and fmt not in allowed:
+            expected = ", ".join(f.value for f in allowed)
+            raise ImageError(f"Unsupported firmware format {fmt.value!r} for backend {backend!r} (expected {expected})")
+        if fmt == FirmwareFormat.IHEX:
+            if not data.segments():
+                raise ImageError(f"Intel HEX firmware for backend {backend!r} contains no data records")
+            image = data.aligned(entry.segment_alignment, fill=0xFF) if entry.segment_alignment else data
+        else:
+            image = data
     else:
         raw = bytes(memoryview(data))
         fmt = detect_format(raw)
-
-        allowed = entry.accepted_formats
-        if allow_raw and FirmwareFormat.RAW_BIN not in allowed:
-            allowed = (*allowed, FirmwareFormat.RAW_BIN)
         if allowed and fmt not in allowed:
             expected = ", ".join(f.value for f in allowed)
             raise ImageError(f"Unsupported firmware format {fmt.value!r} for backend {backend!r} (expected {expected})")
