@@ -81,14 +81,17 @@ class SyncSession:
         )
         self._thread_name = thread_name
         self._lock = threading.Lock()
+        self._open_lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
+        self._close_task: asyncio.Task[None] | None = None
+        self._opened = False
         self._closed = False
 
     @property
     def is_open(self) -> bool:
         with self._lock:
-            return self._loop is not None and not self._closed
+            return self._opened and self._loop is not None and not self._closed
 
     def _run_loop(self, loop: asyncio.AbstractEventLoop, ready: threading.Event) -> None:
         asyncio.set_event_loop(loop)
@@ -110,41 +113,54 @@ class SyncSession:
 
     def open(self) -> Self:
         """Start the background event loop and open the underlying transport."""
-        with self._lock:
-            if self._closed:
-                raise TransportError("SyncSession is closed")
-            if self._loop is not None:
-                return self
+        with self._open_lock:
+            with self._lock:
+                if self._closed:
+                    raise TransportError("SyncSession is closed")
+                if self._opened and self._loop is not None:
+                    return self
 
-            loop = asyncio.new_event_loop()
-            ready = threading.Event()
-            thread = threading.Thread(
-                target=self._run_loop,
-                args=(loop, ready),
-                name=self._thread_name,
-                daemon=True,
-            )
-            thread.start()
-            ready.wait()
+                loop = asyncio.new_event_loop()
+                ready = threading.Event()
+                thread = threading.Thread(
+                    target=self._run_loop,
+                    args=(loop, ready),
+                    name=self._thread_name,
+                    daemon=True,
+                )
+                thread.start()
+                ready.wait()
 
-            self._loop = loop
-            self._thread = thread
+                self._loop = loop
+                self._thread = thread
 
-        try:
-            self.run(self.transport.open())
-        except BaseException:
-            self.close()
-            raise
+            try:
+                asyncio.run_coroutine_threadsafe(self.transport.open(), loop).result()
+            except BaseException:
+                self.close()
+                raise
+
+            with self._lock:
+                if self._closed:
+                    raise TransportError("SyncSession is closed")
+                self._opened = True
 
         return self
 
     def run(self, coro: Coroutine[Any, Any, _T]) -> _T:
         """Execute *coro* on the session's background event loop and return its result."""
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
         with self._lock:
-            if self._loop is None or self._closed:
+            if not self._opened or self._loop is None or self._closed:
                 coro.close()
                 raise TransportError("SyncSession is not open")
-
+            if running_loop is self._loop:
+                coro.close()
+                raise RuntimeError("SyncSession.run() cannot be called from its own event-loop thread")
             future = asyncio.run_coroutine_threadsafe(coro, self._loop)
 
         return future.result()
@@ -194,6 +210,7 @@ class SyncSession:
         with self._lock:
             if self._closed:
                 return
+            self._opened = False
             self._closed = True
             loop = self._loop
             thread = self._thread
@@ -217,7 +234,9 @@ class SyncSession:
             running_loop = None
 
         if running_loop is loop:
-            loop.create_task(_close_transport_and_stop())
+            task = loop.create_task(_close_transport_and_stop())
+            self._close_task = task
+            task.add_done_callback(lambda _t: setattr(self, "_close_task", None))
             return
 
         try:

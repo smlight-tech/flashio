@@ -428,13 +428,98 @@ def test_sync_session_close_from_loop_thread() -> None:
     assert thread is not None
 
     async def _close_from_loop() -> None:
+        with pytest.raises(RuntimeError, match="own event-loop thread"):
+            sess.run(asyncio.sleep(0))
         sess.close()
+        assert sess._close_task is not None
         await asyncio.sleep(0)
 
     sess.run(_close_from_loop())
     thread.join(timeout=1.0)
     assert thread.is_alive() is False
     assert transport.is_open is False
+    assert sess._close_task is None
+
+    # Failing transport.close() when invoked from the loop thread still stops the loop cleanly.
+    class _FailingLoopCloseTransport(MemoryTransport):
+        async def close(self, *, clear_lines: bool = False) -> None:
+            del clear_lines
+            raise TransportError("loop close failed")
+
+    fail_sess = SyncSession(_FailingLoopCloseTransport())
+    fail_sess.open()
+    fail_thread = fail_sess._thread
+    assert fail_thread is not None
+
+    async def _fail_close_from_loop() -> None:
+        fail_sess.close()
+        await asyncio.sleep(0)
+
+    fail_sess.run(_fail_close_from_loop())
+    fail_thread.join(timeout=1.0)
+    assert fail_thread.is_alive() is False
+    assert fail_sess._close_task is None
+
+
+def test_sync_session_open_serialization_hides_unopened_transport() -> None:
+    import threading
+
+    entered_open = threading.Event()
+    release_open = threading.Event()
+
+    class _SlowOpenTransport(MemoryTransport):
+        async def open(self) -> None:
+            entered_open.set()
+            await asyncio.to_thread(release_open.wait, 2.0)
+            await super().open()
+
+    sess = SyncSession(_SlowOpenTransport())
+    open_errors: list[BaseException] = []
+
+    def _opener() -> None:
+        try:
+            sess.open()
+        except BaseException as err:
+            open_errors.append(err)
+
+    t1 = threading.Thread(target=_opener)
+    t1.start()
+    assert entered_open.wait(timeout=1.0)
+
+    # While transport.open() is still pending, is_open is False and run() rejects callers.
+    assert bool(sess.is_open) is False
+    with pytest.raises(TransportError, match="not open"):
+        sess.run(asyncio.sleep(0))
+
+    # A second concurrent open() waits for the first open() rather than returning prematurely.
+    second_done = threading.Event()
+
+    def _second_opener() -> None:
+        sess.open()
+        second_done.set()
+
+    t2 = threading.Thread(target=_second_opener)
+    t2.start()
+    assert second_done.wait(timeout=0.05) is False
+
+    release_open.set()
+    t1.join(timeout=2.0)
+    t2.join(timeout=2.0)
+    assert not open_errors
+    assert second_done.is_set()
+    assert bool(sess.is_open) is True
+    sess.close()
+
+    # Closing while transport.open() completes makes open() fail with TransportError.
+    class _CloseDuringOpenTransport(MemoryTransport):
+        async def open(self) -> None:
+            await super().open()
+            race_sess.close()
+
+    race_sess = SyncSession(_CloseDuringOpenTransport())
+    with pytest.raises(TransportError, match="closed"):
+        race_sess.open()
+    assert bool(race_sess.is_open) is False
 
 
 def test_sync_session_error_paths_and_close_cleanup() -> None:
