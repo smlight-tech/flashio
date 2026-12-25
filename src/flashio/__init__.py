@@ -126,7 +126,7 @@ from .reset import (
 )
 from .runtime import RuntimeSession, RuntimeSwitchResult
 from .session import EntryMode, FlashSession
-from .sync import flash_sync
+from .sync import SyncSession, flash_sync
 from .transport import (
     ByteTransport,
     MemoryTransport,
@@ -233,6 +233,7 @@ __all__ = [
     "SpinelProbeResult",
     "Stage",
     "StubImage",
+    "SyncSession",
     "TargetInfo",
     "TcpTransport",
     "Transport",
