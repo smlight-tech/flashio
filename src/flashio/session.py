@@ -21,7 +21,7 @@ from flashio.errors import (
     ImageValidationError,
     TransportError,
 )
-from flashio.events import AppInfo, FlashResult, ProbeResult, ProgressCallback, ProgressEvent, Stage
+from flashio.events import AppInfo, FlashResult, ProbeResult, ProgressCallback, ProgressEvent, Stage, TargetInfo
 from flashio.firmware import FirmwareImage
 from flashio.probes._sweep import probe_with_sweep
 from flashio.probes.base import AppProbe, ProbeRegistry
@@ -137,71 +137,29 @@ class FlashSession:
             else:
                 raise
 
-    async def flash(
-        self,
-        image: FirmwareImage,
-        *,
-        backend: str,
-        entry_mode: EntryMode = "auto",
-        probe_names: Sequence[str] | None = None,
-        profile: SiliconProfile | str | None = None,
-        erase: EraseMode = "full",
-        force: bool = False,
-        verify: bool = True,
-        reset_after: bool = True,
-        on_progress: ProgressCallback | None = None,
-    ) -> FlashResult:
-        """Run entry -> connect -> identify -> validate -> erase -> write -> verify -> reset."""
-        with high_resolution_timer(1):
-            return await self._flash_impl(
-                image,
-                backend=backend,
-                entry_mode=entry_mode,
-                probe_names=probe_names,
-                profile=profile,
-                erase=erase,
-                force=force,
-                verify=verify,
-                reset_after=reset_after,
-                on_progress=on_progress,
-            )
-
-    async def _flash_impl(
-        self,
-        image: FirmwareImage,
-        *,
-        backend: str,
-        entry_mode: EntryMode,
-        probe_names: Sequence[str] | None,
-        profile: SiliconProfile | str | None,
-        erase: EraseMode,
-        force: bool,
-        verify: bool,
-        reset_after: bool,
-        on_progress: ProgressCallback | None,
-    ) -> FlashResult:
-        if entry_mode not in _VALID_ENTRY_MODES:
-            raise ValueError(f"Unsupported entry_mode: {entry_mode!r}")
-        if erase not in _VALID_ERASE_MODES:
-            raise ValueError(f"Unsupported erase mode: {erase!r}")
-
+    def _resolve_driver(self, backend: str) -> BootloaderBackend:
         try:
-            driver = self.backends.get(backend)
+            return self.backends.get(backend)
         except KeyError as err:
             raise FlashWriteError(str(err)) from err
 
-        resolved_profile: SiliconProfile | None
+    def _resolve_profile(self, profile: SiliconProfile | str | None) -> SiliconProfile | None:
         if isinstance(profile, str):
             try:
-                resolved_profile = self.profiles.get(profile)
+                return self.profiles.get(profile)
             except KeyError as err:
                 raise ImageValidationError(str(err)) from err
-        else:
-            resolved_profile = profile
+        return profile
 
-        if isinstance(driver, _PreEntryValidator):
-            driver.validate_image(image)
-
+    async def _enter_and_identify(
+        self,
+        driver: BootloaderBackend,
+        *,
+        entry_mode: EntryMode,
+        probe_names: Sequence[str] | None,
+        resolved_profile: SiliconProfile | None,
+        on_progress: ProgressCallback | None,
+    ) -> tuple[TargetInfo, ProbeResult | None]:
         def _emit(stage: Stage, current: int, total: int) -> None:
             _LOGGER.debug("Stage %s: %d/%d", stage.value, current, total)
             if on_progress is not None:
@@ -294,6 +252,111 @@ class FlashSession:
         _emit(Stage.IDENTIFY, 0, 1)
         target = await driver.identify(self.transport)
         _emit(Stage.IDENTIFY, 1, 1)
+
+        if resolved_profile is not None:
+            if target.profile is None:
+                target = replace(target, profile=resolved_profile)
+            elif target.profile != resolved_profile:
+                raise ImageValidationError(
+                    f"Identified target profile {target.profile.name!r} does not match "
+                    f"requested profile {resolved_profile.name!r}"
+                )
+
+        return target, probe_result
+
+    async def connect_bootloader(
+        self,
+        *,
+        backend: str,
+        entry_mode: EntryMode = "auto",
+        probe_names: Sequence[str] | None = None,
+        profile: SiliconProfile | str | None = None,
+        on_progress: ProgressCallback | None = None,
+    ) -> tuple[BootloaderBackend, TargetInfo]:
+        """Enter the target bootloader, connect, identify, and optionally enforce *profile*."""
+        if entry_mode not in _VALID_ENTRY_MODES:
+            raise ValueError(f"Unsupported entry_mode: {entry_mode!r}")
+
+        driver = self._resolve_driver(backend)
+        resolved_profile = self._resolve_profile(profile)
+
+        with high_resolution_timer(1):
+            target, _ = await self._enter_and_identify(
+                driver,
+                entry_mode=entry_mode,
+                probe_names=probe_names,
+                resolved_profile=resolved_profile,
+                on_progress=on_progress,
+            )
+
+        return driver, target
+
+    async def flash(
+        self,
+        image: FirmwareImage,
+        *,
+        backend: str,
+        entry_mode: EntryMode = "auto",
+        probe_names: Sequence[str] | None = None,
+        profile: SiliconProfile | str | None = None,
+        erase: EraseMode = "full",
+        force: bool = False,
+        verify: bool = True,
+        reset_after: bool = True,
+        on_progress: ProgressCallback | None = None,
+    ) -> FlashResult:
+        """Run entry -> connect -> identify -> validate -> erase -> write -> verify -> reset."""
+        with high_resolution_timer(1):
+            return await self._flash_impl(
+                image,
+                backend=backend,
+                entry_mode=entry_mode,
+                probe_names=probe_names,
+                profile=profile,
+                erase=erase,
+                force=force,
+                verify=verify,
+                reset_after=reset_after,
+                on_progress=on_progress,
+            )
+
+    async def _flash_impl(
+        self,
+        image: FirmwareImage,
+        *,
+        backend: str,
+        entry_mode: EntryMode,
+        probe_names: Sequence[str] | None,
+        profile: SiliconProfile | str | None,
+        erase: EraseMode,
+        force: bool,
+        verify: bool,
+        reset_after: bool,
+        on_progress: ProgressCallback | None,
+    ) -> FlashResult:
+        if entry_mode not in _VALID_ENTRY_MODES:
+            raise ValueError(f"Unsupported entry_mode: {entry_mode!r}")
+        if erase not in _VALID_ERASE_MODES:
+            raise ValueError(f"Unsupported erase mode: {erase!r}")
+
+        driver = self._resolve_driver(backend)
+        resolved_profile = self._resolve_profile(profile)
+
+        if isinstance(driver, _PreEntryValidator):
+            driver.validate_image(image)
+
+        def _emit(stage: Stage, current: int, total: int) -> None:
+            _LOGGER.debug("Stage %s: %d/%d", stage.value, current, total)
+            if on_progress is not None:
+                on_progress(ProgressEvent(stage=stage, current=current, total=total))
+
+        target, probe_result = await self._enter_and_identify(
+            driver,
+            entry_mode=entry_mode,
+            probe_names=probe_names,
+            resolved_profile=None,
+            on_progress=on_progress,
+        )
 
         _emit(Stage.VALIDATE, 0, 1)
         try:

@@ -9,6 +9,14 @@ from collections.abc import Buffer, Sequence
 from dataclasses import dataclass
 from typing import SupportsInt
 
+from wirespec.backup import (
+    BackupWireError,
+    CoordinatorBackup,
+    decode_backup_export_srsp,
+    decode_backup_records,
+    encode_backup_export_req,
+    records_to_backup,
+)
 from wirespec.mt import MtError, MtStatus, MtSubsystem, MtSysCommand, MtType, mt_cmd0
 from wirespec.runtime import (
     RuntimeHeader,
@@ -22,7 +30,7 @@ from wirespec.runtime import (
 )
 from wirespec.spinel import SpinelError, SpinelProperty
 
-from flashio._validation import require_positive_float
+from flashio._validation import require_positive_float, require_positive_int
 from flashio.errors import ProbeError
 from flashio.events import AppInfo
 from flashio.probes._sweep import probe_with_sweep
@@ -33,11 +41,15 @@ from flashio.probes.znp import ZnpProbe, mt_sreq
 from flashio.transport.base import ByteTransport
 
 __all__ = [
+    "DEFAULT_MAX_BACKUP_BYTES",
+    "DEFAULT_MAX_BACKUP_CHUNKS",
     "RuntimeSession",
     "RuntimeSwitchResult",
 ]
 
 _DEFAULT_TIMEOUT = 1.0
+DEFAULT_MAX_BACKUP_CHUNKS = 256
+DEFAULT_MAX_BACKUP_BYTES = 256 * 1024
 
 
 @dataclass(frozen=True)
@@ -159,3 +171,59 @@ class RuntimeSession:
     ) -> RuntimeSwitchResult:
         """Alias for :meth:`select_runtime`."""
         return await self.select_runtime(mode, reset=reset, sku=sku, timeout=timeout)
+
+    async def export_backup(
+        self,
+        *,
+        timeout: float | None = None,
+        max_chunks: int = DEFAULT_MAX_BACKUP_CHUNKS,
+        max_bytes: int = DEFAULT_MAX_BACKUP_BYTES,
+    ) -> CoordinatorBackup:
+        """Export a ZeroStack MT coordinator backup via ``SYS_ZS_BACKUP_EXPORT`` (0x21 0x70).
+
+        Streams cursor-paginated chunks while enforcing generation stability, cursor progress,
+        chunk-count, and payload-size bounds, then decodes and returns a
+        :class:`~wirespec.backup.CoordinatorBackup`.
+        """
+        effective_timeout = self.timeout if timeout is None else require_positive_float(timeout, "timeout")
+        chunk_limit = require_positive_int(max_chunks, "max_chunks")
+        byte_limit = require_positive_int(max_bytes, "max_bytes")
+
+        payload = bytearray()
+        cursor = 0
+        generation: int | None = None
+        expected_cmd0 = mt_cmd0(MtType.SRSP, MtSubsystem.SYS)
+        expected_cmd1 = int(MtSysCommand.ZS_BACKUP_EXPORT)
+
+        for _ in range(chunk_limit):
+            request_generation = 0 if generation is None else generation
+            frame = await mt_sreq(
+                self.transport,
+                encode_backup_export_req(cursor, request_generation),
+                expected_cmd0=expected_cmd0,
+                expected_cmd1=expected_cmd1,
+                timeout=effective_timeout,
+            )
+            chunk = decode_backup_export_srsp(frame, cursor=cursor)
+
+            if generation is None:
+                generation = chunk.generation
+            elif chunk.generation != generation:
+                raise BackupWireError(
+                    f"Coordinator backup generation changed during export: {generation} -> {chunk.generation}"
+                )
+
+            if len(payload) + len(chunk.payload) > byte_limit:
+                raise BackupWireError(f"Coordinator backup payload exceeded {byte_limit} bytes")
+            payload.extend(chunk.payload)
+
+            if chunk.is_done:
+                break
+            if not chunk.payload or chunk.next_cursor <= cursor:
+                raise BackupWireError(f"Coordinator backup cursor did not advance: {cursor} -> {chunk.next_cursor}")
+            cursor = chunk.next_cursor
+        else:
+            raise BackupWireError(f"Coordinator backup exceeded {chunk_limit} chunks")
+
+        records = decode_backup_records(payload)
+        return records_to_backup(records)

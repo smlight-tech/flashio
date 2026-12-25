@@ -10,6 +10,7 @@ from .base import (
     BackendRegistry,
     BootloaderBackend,
     EraseMode,
+    ReadableBackend,
     WriteProgressCallback,
 )
 from .esp import EspBackend, StubImage, default_esp_stub
@@ -24,6 +25,7 @@ __all__ = [
     "EraseMode",
     "EspBackend",
     "GeckoBackend",
+    "ReadableBackend",
     "SblBackend",
     "StubImage",
     "WriteProgressCallback",

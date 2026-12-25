@@ -37,6 +37,7 @@ from .backends import (
     EraseMode,
     EspBackend,
     GeckoBackend,
+    ReadableBackend,
     SblBackend,
     StubImage,
     WriteProgressCallback,
@@ -57,6 +58,7 @@ from .dispatch import (
     open_session,
     register_backend,
     register_probe,
+    validate_firmware,
 )
 from .errors import (
     BootloaderEntryError,
@@ -213,6 +215,7 @@ __all__ = [
     "ProfileRegistry",
     "ProgressCallback",
     "ProgressEvent",
+    "ReadableBackend",
     "ResetStrategy",
     "RuntimeCap",
     "RuntimeHeader",
@@ -287,6 +290,7 @@ __all__ = [
     "transport_from_url",
     "usb",
     "usb_product_name",
+    "validate_firmware",
     "wire_tap",
     "write_eui64",
 ]

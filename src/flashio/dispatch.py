@@ -8,10 +8,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Buffer, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
+from wirespec import FirmwareFormat, SiliconProfile, detect_format
 from wirespec.xmodem import has_gecko_prompt, parse_gecko_banner
 
 from flashio._validation import require_non_negative_float, require_positive_float
@@ -19,8 +20,9 @@ from flashio.backends.base import BackendRegistry, BootloaderBackend
 from flashio.backends.esp import EspBackend
 from flashio.backends.gecko import GeckoBackend
 from flashio.backends.sbl import SblBackend
-from flashio.errors import TransportError
-from flashio.events import AppInfo
+from flashio.errors import ImageError, TransportError
+from flashio.events import AppInfo, TargetInfo
+from flashio.firmware import FirmwareImage
 from flashio.probes.base import AppProbe, ProbeRegistry
 from flashio.probes.ezsp import EzspProbe
 from flashio.probes.gecko import GeckoBootloaderProbe
@@ -49,6 +51,7 @@ __all__ = [
     "open_session",
     "register_backend",
     "register_probe",
+    "validate_firmware",
 ]
 
 _LOGGER = logging.getLogger("flashio.dispatch")
@@ -85,6 +88,8 @@ class BackendEntry:
     name: str
     factory: BackendFactory
     default_probes: tuple[str, ...] = ()
+    accepted_formats: tuple[FirmwareFormat, ...] = ()
+    segment_alignment: int | None = None
 
 
 _BACKEND_ENTRIES: dict[str, BackendEntry] = {}
@@ -102,6 +107,8 @@ def register_backend(
     factory: BackendFactory,
     *,
     default_probes: Sequence[str] = (),
+    accepted_formats: Sequence[FirmwareFormat] = (),
+    segment_alignment: int | None = None,
     replace: bool = False,
 ) -> None:
     """Register a backend factory and its default probe names."""
@@ -109,7 +116,13 @@ def register_backend(
     if key in _BACKEND_ENTRIES and not replace:
         raise ValueError(f"Backend {key!r} is already registered")
     probe_tuple = tuple(_validate_name(p, "Probe") for p in default_probes)
-    _BACKEND_ENTRIES[key] = BackendEntry(name=key, factory=factory, default_probes=probe_tuple)
+    _BACKEND_ENTRIES[key] = BackendEntry(
+        name=key,
+        factory=factory,
+        default_probes=probe_tuple,
+        accepted_formats=tuple(accepted_formats),
+        segment_alignment=segment_alignment,
+    )
 
 
 def register_probe(
@@ -153,6 +166,57 @@ def create_backend(backend: str, **backend_kwargs: Any) -> BootloaderBackend:
     """Instantiate a registered backend by canonical name."""
     entry = get_backend_entry(backend)
     return entry.factory(**backend_kwargs)
+
+
+def validate_firmware(
+    data: Buffer | FirmwareImage,
+    *,
+    backend: str,
+    profile: SiliconProfile,
+    allow_raw: bool = False,
+    require_eof: bool = True,
+    base_address: int = 0,
+    force: bool = False,
+    **backend_kwargs: Any,
+) -> FirmwareImage:
+    """Parse (if raw bytes) and pre-flight validate firmware against *backend* and *profile*.
+
+    Raises :class:`~flashio.errors.ImageError` for malformed or unsupported container formats,
+    and :class:`~flashio.errors.ImageValidationError` when backend silicon/memory/CCFG checks fail.
+    """
+    entry = get_backend_entry(backend)
+
+    if isinstance(data, FirmwareImage):
+        image = data
+    else:
+        raw = bytes(memoryview(data))
+        fmt = detect_format(raw)
+
+        allowed = entry.accepted_formats
+        if allow_raw and FirmwareFormat.RAW_BIN not in allowed:
+            allowed = (*allowed, FirmwareFormat.RAW_BIN)
+        if allowed and fmt not in allowed:
+            expected = ", ".join(f.value for f in allowed)
+            raise ImageError(f"Unsupported firmware format {fmt.value!r} for backend {backend!r} (expected {expected})")
+
+        if fmt == FirmwareFormat.IHEX:
+            parsed = FirmwareImage.from_bytes(raw, format=FirmwareFormat.IHEX, require_eof=require_eof)
+            if not parsed.segments():
+                raise ImageError(f"Intel HEX firmware for backend {backend!r} contains no data records")
+            image = parsed.aligned(entry.segment_alignment, fill=0xFF) if entry.segment_alignment else parsed
+        else:
+            image = FirmwareImage.from_bytes(raw, format=fmt, base_address=base_address)
+
+    expected_target = TargetInfo(
+        backend=backend,
+        chip_name=profile.name,
+        flash_size=profile.flash_size,
+        profile=profile,
+    )
+    driver = entry.factory(**backend_kwargs)
+    driver.validate(expected_target, image, force=force)
+
+    return image
 
 
 def _build_probe_registry(
@@ -642,18 +706,22 @@ def _register_builtins() -> None:
         "sbl",
         SblBackend,
         default_probes=("zerostack", "znp", "spinel"),
+        accepted_formats=(FirmwareFormat.IHEX,),
+        segment_alignment=4,
         replace=True,
     )
     register_backend(
         "gecko",
         GeckoBackend,
         default_probes=("gecko_bootloader", "ezsp", "spinel", "zerostack"),
+        accepted_formats=(FirmwareFormat.GBL3,),
         replace=True,
     )
     register_backend(
         "esp",
         EspBackend,
         default_probes=(),
+        accepted_formats=(FirmwareFormat.ESP_APP, FirmwareFormat.ESP_FULL, FirmwareFormat.RAW_BIN),
         replace=True,
     )
 
