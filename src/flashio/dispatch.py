@@ -8,10 +8,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Buffer, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, cast
 
+from wirespec import FirmwareFormat, SiliconProfile, detect_format
+from wirespec.esp import EspChipSpec, EspSpecError, esp_chip_by_name
 from wirespec.xmodem import has_gecko_prompt, parse_gecko_banner
 
 from flashio._validation import require_non_negative_float, require_positive_float
@@ -19,8 +21,9 @@ from flashio.backends.base import BackendRegistry, BootloaderBackend
 from flashio.backends.esp import EspBackend
 from flashio.backends.gecko import GeckoBackend
 from flashio.backends.sbl import SblBackend
-from flashio.errors import TransportError
-from flashio.events import AppInfo
+from flashio.errors import ImageError, ImageValidationError, TransportError
+from flashio.events import AppInfo, TargetInfo
+from flashio.firmware import FirmwareImage
 from flashio.probes.base import AppProbe, ProbeRegistry
 from flashio.probes.ezsp import EzspProbe
 from flashio.probes.gecko import GeckoBootloaderProbe
@@ -29,7 +32,7 @@ from flashio.probes.zerostack import ZeroStackProbe
 from flashio.probes.znp import ZnpProbe
 from flashio.profiles import ProfileRegistry
 from flashio.reset.base import ResetStrategy
-from flashio.session import FlashSession
+from flashio.session import EntryMode, FlashSession
 from flashio.transport import transport_from_url, wire_tap
 from flashio.transport.base import ByteTransport, SerialControl
 from flashio.transport.tcp import unwrap_tcp_transport
@@ -49,6 +52,7 @@ __all__ = [
     "open_session",
     "register_backend",
     "register_probe",
+    "validate_firmware",
 ]
 
 _LOGGER = logging.getLogger("flashio.dispatch")
@@ -80,11 +84,17 @@ class AutoProbeResult:
 
 @dataclass(frozen=True, slots=True)
 class BackendEntry:
-    """Registered backend factory and its default application probe sequence."""
+    """Registered backend factory, default probes, formats, and capability flags."""
 
     name: str
     factory: BackendFactory
     default_probes: tuple[str, ...] = ()
+    accepted_formats: tuple[FirmwareFormat, ...] = ()
+    segment_alignment: int | None = None
+    supports_read_memory: bool = False
+    default_entry_mode: EntryMode = "auto"
+    supports_crash_loop_detection: bool = False
+    supports_secondary_ieee: bool = False
 
 
 _BACKEND_ENTRIES: dict[str, BackendEntry] = {}
@@ -102,14 +112,30 @@ def register_backend(
     factory: BackendFactory,
     *,
     default_probes: Sequence[str] = (),
+    accepted_formats: Sequence[FirmwareFormat] = (),
+    segment_alignment: int | None = None,
+    supports_read_memory: bool = False,
+    default_entry_mode: EntryMode = "auto",
+    supports_crash_loop_detection: bool = False,
+    supports_secondary_ieee: bool = False,
     replace: bool = False,
 ) -> None:
-    """Register a backend factory and its default probe names."""
+    """Register a backend factory, default probes, accepted formats, and capabilities."""
     key = _validate_name(name, "Backend")
     if key in _BACKEND_ENTRIES and not replace:
         raise ValueError(f"Backend {key!r} is already registered")
     probe_tuple = tuple(_validate_name(p, "Probe") for p in default_probes)
-    _BACKEND_ENTRIES[key] = BackendEntry(name=key, factory=factory, default_probes=probe_tuple)
+    _BACKEND_ENTRIES[key] = BackendEntry(
+        name=key,
+        factory=factory,
+        default_probes=probe_tuple,
+        accepted_formats=tuple(accepted_formats),
+        segment_alignment=segment_alignment,
+        supports_read_memory=supports_read_memory,
+        default_entry_mode=default_entry_mode,
+        supports_crash_loop_detection=supports_crash_loop_detection,
+        supports_secondary_ieee=supports_secondary_ieee,
+    )
 
 
 def register_probe(
@@ -153,6 +179,74 @@ def create_backend(backend: str, **backend_kwargs: Any) -> BootloaderBackend:
     """Instantiate a registered backend by canonical name."""
     entry = get_backend_entry(backend)
     return entry.factory(**backend_kwargs)
+
+
+def _resolve_esp_chip(profile: SiliconProfile | EspChipSpec) -> EspChipSpec:
+    try:
+        return esp_chip_by_name(profile.name)
+    except EspSpecError as err:
+        raise ImageValidationError(f"Unsupported ESP profile {profile.name!r}: {err}") from err
+
+
+def validate_firmware(
+    data: Buffer | FirmwareImage,
+    *,
+    backend: str,
+    profile: SiliconProfile | EspChipSpec,
+    allow_raw: bool = False,
+    require_eof: bool = True,
+    base_address: int = 0,
+    force: bool = False,
+    **backend_kwargs: Any,
+) -> FirmwareImage:
+    """Parse firmware bytes and validate the image for a backend and silicon profile.
+
+    Raises:
+        ImageError: The container is malformed or unsupported by the selected backend.
+        ImageValidationError: The image conflicts with the target profile or memory layout.
+    """
+    entry = get_backend_entry(backend)
+    allowed = entry.accepted_formats
+    if allow_raw and FirmwareFormat.RAW_BIN not in allowed:
+        allowed = (*allowed, FirmwareFormat.RAW_BIN)
+
+    if isinstance(data, FirmwareImage):
+        fmt = data.format
+        if allowed and fmt not in allowed:
+            expected = ", ".join(f.value for f in allowed)
+            raise ImageError(f"Unsupported firmware format {fmt.value!r} for backend {backend!r} (expected {expected})")
+        if fmt == FirmwareFormat.IHEX:
+            if not data.segments():
+                raise ImageError(f"Intel HEX firmware for backend {backend!r} contains no data records")
+            image = data.aligned(entry.segment_alignment, fill=0xFF) if entry.segment_alignment else data
+        else:
+            image = data
+    else:
+        raw = bytes(memoryview(data))
+        fmt = detect_format(raw)
+        if allowed and fmt not in allowed:
+            expected = ", ".join(f.value for f in allowed)
+            raise ImageError(f"Unsupported firmware format {fmt.value!r} for backend {backend!r} (expected {expected})")
+
+        if fmt == FirmwareFormat.IHEX:
+            parsed = FirmwareImage.from_bytes(raw, format=FirmwareFormat.IHEX, require_eof=require_eof)
+            if not parsed.segments():
+                raise ImageError(f"Intel HEX firmware for backend {backend!r} contains no data records")
+            image = parsed.aligned(entry.segment_alignment, fill=0xFF) if entry.segment_alignment else parsed
+        else:
+            image = FirmwareImage.from_bytes(raw, format=fmt, base_address=base_address)
+
+    expected_target = TargetInfo(
+        backend=backend,
+        chip_name=profile.name,
+        flash_size=getattr(profile, "flash_size", 0),
+        profile=None if backend == "esp" else cast(SiliconProfile, profile),
+        metadata=({"chip_id": f"0x{_resolve_esp_chip(profile).image_chip_id:04X}"} if backend == "esp" else {}),
+    )
+    driver = entry.factory(**backend_kwargs)
+    driver.validate(expected_target, image, force=force)
+
+    return image
 
 
 def _build_probe_registry(
@@ -642,18 +736,30 @@ def _register_builtins() -> None:
         "sbl",
         SblBackend,
         default_probes=("zerostack", "znp", "spinel"),
+        accepted_formats=(FirmwareFormat.IHEX,),
+        segment_alignment=4,
+        supports_read_memory=True,
+        default_entry_mode="hardware_only",
+        supports_secondary_ieee=True,
         replace=True,
     )
     register_backend(
         "gecko",
         GeckoBackend,
         default_probes=("gecko_bootloader", "ezsp", "spinel", "zerostack"),
+        accepted_formats=(FirmwareFormat.GBL3,),
+        supports_read_memory=False,
+        default_entry_mode="app_only",
+        supports_crash_loop_detection=True,
         replace=True,
     )
     register_backend(
         "esp",
         EspBackend,
         default_probes=(),
+        accepted_formats=(FirmwareFormat.ESP_APP, FirmwareFormat.ESP_FULL, FirmwareFormat.RAW_BIN),
+        supports_read_memory=True,
+        default_entry_mode="hardware_only",
         replace=True,
     )
 

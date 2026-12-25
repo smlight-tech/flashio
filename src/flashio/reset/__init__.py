@@ -58,4 +58,23 @@ __all__ = [
     "find_gpiochip_by_label",
     "find_gpiochip_for_serial_port",
     "make_active_low_boot_pattern",
+    "reset_from_name",
 ]
+
+
+def reset_from_name(name: str, *, port: str | None = None) -> ResetStrategy:
+    """Resolve a canonical reset strategy preset name into a :class:`ResetStrategy` instance."""
+    key = name.strip().lower()
+    if key == "none":
+        return NoopReset()
+    if key == "dtr_rts":
+        return DtrRtsReset(inverted=False)
+    if key == "dtr_rts_inverted":
+        return DtrRtsReset(inverted=True)
+    if key == "esp_classic":
+        return EspClassicReset()
+    if key == "esp_usb_jtag":
+        return EspUsbJtagReset()
+    if key == "esp_auto":
+        return EspAutoReset(port)
+    raise ValueError(f"Unsupported reset strategy: {name!r}")

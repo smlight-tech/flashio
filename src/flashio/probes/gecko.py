@@ -88,8 +88,9 @@ async def detect_crash_loop(
 ) -> str | None:
     """Listen passively for repeated Simplicity SDK ``[ASSERT:`` crash markers.
 
-    Returns the first matched assertion line when ``marker`` appears at least
-    ``min_occurrences`` times within ``timeout_s``, or ``None`` on normal silence or EOF.
+    Returns:
+        The first matched assertion line when ``marker`` appears at least
+        ``min_occurrences`` times within ``timeout_s``, or ``None`` on silence or EOF.
     """
     duration = require_positive_float(timeout_s, "timeout_s")
     threshold = require_positive_int(min_occurrences, "min_occurrences")

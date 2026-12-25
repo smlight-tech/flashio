@@ -71,8 +71,10 @@ async def mt_sreq(
 ) -> MtFrame:
     """Send an MT SREQ frame and wait for its matching SRSP, skipping unsolicited AREQs.
 
-    Raises :class:`~flashio.errors.ProbeError` on timeout, MT RPC error (``0x60 0x00``),
-    or malformed response, and :class:`~flashio.errors.TransportError` on unexpected EOF.
+    Raises:
+        ProbeError: The response times out, contains an MT RPC error (``0x60 0x00``),
+            or is malformed.
+        TransportError: The transport reaches EOF unexpectedly.
     """
     deframer = MtDeframer(host_side=True)
     await transport.write(request)
@@ -140,7 +142,9 @@ class ZnpProbe:
     ) -> str | None:
         """Query optional SMLIGHT/ZeroStack ``SYS_MODEL_NAME`` (``0x21 0x2F``).
 
-        Returns ``None`` if the target does not implement ``0x2F`` (``ERR_COMMAND_ID`` or timeout).
+        Returns:
+            The model name, or ``None`` if the target does not implement ``0x2F``
+            (``ERR_COMMAND_ID`` or timeout).
         """
         effective_timeout = self.timeout if timeout is None else timeout
         try:

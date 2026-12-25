@@ -37,6 +37,7 @@ from .backends import (
     EraseMode,
     EspBackend,
     GeckoBackend,
+    ReadableBackend,
     SblBackend,
     StubImage,
     WriteProgressCallback,
@@ -57,6 +58,7 @@ from .dispatch import (
     open_session,
     register_backend,
     register_probe,
+    validate_firmware,
 )
 from .errors import (
     BootloaderEntryError,
@@ -123,10 +125,11 @@ from .reset import (
     find_gpiochip_by_label,
     find_gpiochip_for_serial_port,
     make_active_low_boot_pattern,
+    reset_from_name,
 )
 from .runtime import RuntimeSession, RuntimeSwitchResult
 from .session import EntryMode, FlashSession
-from .sync import flash_sync
+from .sync import SyncSession, flash_sync
 from .transport import (
     ByteTransport,
     MemoryTransport,
@@ -213,6 +216,7 @@ __all__ = [
     "ProfileRegistry",
     "ProgressCallback",
     "ProgressEvent",
+    "ReadableBackend",
     "ResetStrategy",
     "RuntimeCap",
     "RuntimeHeader",
@@ -233,6 +237,7 @@ __all__ = [
     "SpinelProbeResult",
     "Stage",
     "StubImage",
+    "SyncSession",
     "TargetInfo",
     "TcpTransport",
     "Transport",
@@ -279,6 +284,7 @@ __all__ = [
     "register_backend",
     "register_probe",
     "reset",
+    "reset_from_name",
     "runtime",
     "session",
     "sync",
@@ -286,6 +292,7 @@ __all__ = [
     "transport_from_url",
     "usb",
     "usb_product_name",
+    "validate_firmware",
     "wire_tap",
     "write_eui64",
 ]

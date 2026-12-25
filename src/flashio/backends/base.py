@@ -20,6 +20,7 @@ __all__ = [
     "BackendRegistry",
     "BootloaderBackend",
     "EraseMode",
+    "ReadableBackend",
     "WriteProgressCallback",
 ]
 
@@ -77,6 +78,21 @@ class BootloaderBackend(Protocol):
 
     async def reset(self, transport: ByteTransport, target: TargetInfo) -> None:
         """Reset the target out of bootloader mode into the programmed application."""
+
+
+@runtime_checkable
+class ReadableBackend(BootloaderBackend, Protocol):
+    """Bootloader backend protocol extension for reading target memory regions."""
+
+    async def read_memory(
+        self,
+        transport: ByteTransport,
+        address: int,
+        size: int,
+        *,
+        on_progress: WriteProgressCallback | None = None,
+    ) -> bytes:
+        """Read ``size`` bytes starting at ``address`` from target flash/memory."""
 
 
 class BackendRegistry(_Registry[BootloaderBackend]):

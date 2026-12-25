@@ -137,8 +137,9 @@ def find_gpio_line_by_name(
 ) -> tuple[str, int]:
     """Locate the unique ``(chip_path, offset)`` exposing a single named DTS GPIO line.
 
-    Fails fast with :class:`~flashio.errors.BootloaderEntryError` if *line_name*
-    is not found on any ``/dev/gpiochipN`` device or if multiple chips expose it.
+    Raises:
+        BootloaderEntryError: *line_name* is missing or exposed by multiple GPIO chips.
+        ValueError: *line_name* is empty.
     """
     if not line_name:
         raise ValueError("GPIO line name must be non-empty")
@@ -270,8 +271,9 @@ def find_gpiochip_by_label(
 ) -> str:
     """Find the unique ``/dev/gpiochipN`` whose ``gpiod`` chip label equals *label*.
 
-    Fails fast if zero or multiple matching chips are present so the wrong USB
-    adapter is never toggled when multiple devices are attached.
+    Raises:
+        BootloaderEntryError: Zero or multiple matching chips are present.
+        ValueError: *label* is empty.
     """
     if not label:
         raise ValueError("GPIO chip label must be non-empty")
