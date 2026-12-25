@@ -42,6 +42,7 @@ from flashio import (
     RuntimeSession,
     SblBackend,
     TargetInfo,
+    get_backend_entry,
     validate_firmware,
 )
 from flashio.backends.base import WriteProgressCallback
@@ -301,3 +302,23 @@ def test_validate_firmware_across_backends_and_formats() -> None:
     bad_gbl = _make_valid_gbl3(0x00004000)
     with pytest.raises(ImageValidationError):
         validate_firmware(bad_gbl, backend="gecko", profile=EFR32MG24_1024K, expected_profile=EFR32MG24_1024K)
+
+
+def test_builtin_backend_capabilities_and_reset_from_name() -> None:
+    sbl = get_backend_entry("sbl")
+    assert sbl.supports_read_memory is True
+    assert sbl.default_entry_mode == "hardware_only"
+    assert sbl.supports_crash_loop_detection is False
+    assert sbl.supports_secondary_ieee is True
+
+    gecko = get_backend_entry("gecko")
+    assert gecko.supports_read_memory is False
+    assert gecko.default_entry_mode == "app_only"
+    assert gecko.supports_crash_loop_detection is True
+    assert gecko.supports_secondary_ieee is False
+
+    esp = get_backend_entry("esp")
+    assert esp.supports_read_memory is True
+    assert esp.default_entry_mode == "hardware_only"
+    assert esp.supports_crash_loop_detection is False
+    assert esp.supports_secondary_ieee is False

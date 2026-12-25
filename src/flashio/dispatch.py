@@ -31,7 +31,7 @@ from flashio.probes.zerostack import ZeroStackProbe
 from flashio.probes.znp import ZnpProbe
 from flashio.profiles import ProfileRegistry
 from flashio.reset.base import ResetStrategy
-from flashio.session import FlashSession
+from flashio.session import EntryMode, FlashSession
 from flashio.transport import transport_from_url, wire_tap
 from flashio.transport.base import ByteTransport, SerialControl
 from flashio.transport.tcp import unwrap_tcp_transport
@@ -83,13 +83,17 @@ class AutoProbeResult:
 
 @dataclass(frozen=True, slots=True)
 class BackendEntry:
-    """Registered backend factory and its default application probe sequence."""
+    """Registered backend factory, default probes, formats, and capability flags."""
 
     name: str
     factory: BackendFactory
     default_probes: tuple[str, ...] = ()
     accepted_formats: tuple[FirmwareFormat, ...] = ()
     segment_alignment: int | None = None
+    supports_read_memory: bool = False
+    default_entry_mode: EntryMode = "auto"
+    supports_crash_loop_detection: bool = False
+    supports_secondary_ieee: bool = False
 
 
 _BACKEND_ENTRIES: dict[str, BackendEntry] = {}
@@ -109,9 +113,13 @@ def register_backend(
     default_probes: Sequence[str] = (),
     accepted_formats: Sequence[FirmwareFormat] = (),
     segment_alignment: int | None = None,
+    supports_read_memory: bool = False,
+    default_entry_mode: EntryMode = "auto",
+    supports_crash_loop_detection: bool = False,
+    supports_secondary_ieee: bool = False,
     replace: bool = False,
 ) -> None:
-    """Register a backend factory and its default probe names."""
+    """Register a backend factory, default probes, accepted formats, and capabilities."""
     key = _validate_name(name, "Backend")
     if key in _BACKEND_ENTRIES and not replace:
         raise ValueError(f"Backend {key!r} is already registered")
@@ -122,6 +130,10 @@ def register_backend(
         default_probes=probe_tuple,
         accepted_formats=tuple(accepted_formats),
         segment_alignment=segment_alignment,
+        supports_read_memory=supports_read_memory,
+        default_entry_mode=default_entry_mode,
+        supports_crash_loop_detection=supports_crash_loop_detection,
+        supports_secondary_ieee=supports_secondary_ieee,
     )
 
 
@@ -708,6 +720,9 @@ def _register_builtins() -> None:
         default_probes=("zerostack", "znp", "spinel"),
         accepted_formats=(FirmwareFormat.IHEX,),
         segment_alignment=4,
+        supports_read_memory=True,
+        default_entry_mode="hardware_only",
+        supports_secondary_ieee=True,
         replace=True,
     )
     register_backend(
@@ -715,6 +730,9 @@ def _register_builtins() -> None:
         GeckoBackend,
         default_probes=("gecko_bootloader", "ezsp", "spinel", "zerostack"),
         accepted_formats=(FirmwareFormat.GBL3,),
+        supports_read_memory=False,
+        default_entry_mode="app_only",
+        supports_crash_loop_detection=True,
         replace=True,
     )
     register_backend(
@@ -722,6 +740,8 @@ def _register_builtins() -> None:
         EspBackend,
         default_probes=(),
         accepted_formats=(FirmwareFormat.ESP_APP, FirmwareFormat.ESP_FULL, FirmwareFormat.RAW_BIN),
+        supports_read_memory=True,
+        default_entry_mode="hardware_only",
         replace=True,
     )
 
