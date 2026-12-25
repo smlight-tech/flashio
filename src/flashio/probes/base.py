@@ -36,7 +36,8 @@ class AppProbe(Protocol):
     async def enter_bootloader(self, transport: ByteTransport) -> int | None:
         """Command the running application into bootloader mode.
 
-        Returns the expected bootloader baudrate if it differs from the app baudrate.
+        Returns:
+            The expected bootloader baudrate if it differs from the app baudrate.
         """
 
 

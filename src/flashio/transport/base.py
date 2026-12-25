@@ -127,10 +127,18 @@ class ByteTransport(Protocol):
         """Close the transport connection cleanly."""
 
     async def read(self, n: int = -1, *, timeout: float | None = None) -> bytes:
-        """Read up to ``n`` bytes (or any available chunk when ``n < 0``). Returns ``b""`` on EOF."""
+        """Read up to ``n`` bytes, or all available bytes when ``n < 0``.
+
+        Returns:
+            The received bytes, or ``b""`` on EOF.
+        """
 
     async def read_exact(self, n: int, *, timeout: float | None = None) -> bytes:
-        """Read exactly ``n`` bytes, raising :class:`~flashio.errors.TransportError` on EOF."""
+        """Read exactly ``n`` bytes.
+
+        Raises:
+            TransportError: EOF is reached before ``n`` bytes are received.
+        """
 
     async def write(self, data: Buffer) -> None:
         """Write ``data`` to the transport."""
