@@ -420,6 +420,23 @@ def test_sync_session_lifecycle_multi_step_and_cross_thread(tmp_path: Path) -> N
         sess.run(asyncio.sleep(0))
 
 
+def test_sync_session_close_from_loop_thread() -> None:
+    transport = MemoryTransport()
+    sess = SyncSession(transport)
+    sess.open()
+    thread = sess._thread
+    assert thread is not None
+
+    async def _close_from_loop() -> None:
+        sess.close()
+        await asyncio.sleep(0)
+
+    sess.run(_close_from_loop())
+    thread.join(timeout=1.0)
+    assert thread.is_alive() is False
+    assert transport.is_open is False
+
+
 def test_sync_session_error_paths_and_close_cleanup() -> None:
     class _FailingTransport(MemoryTransport):
         def __init__(self, *, fail_open: bool = False, fail_close: bool = False) -> None:

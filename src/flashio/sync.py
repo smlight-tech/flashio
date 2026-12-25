@@ -203,6 +203,23 @@ class SyncSession:
         if loop is None:
             return
 
+        async def _close_transport_and_stop() -> None:
+            try:
+                await self.transport.close()
+            except (FlasherError, OSError) as err:
+                _LOGGER.debug("Ignoring cleanup error closing transport: %s", err)
+            finally:
+                loop.stop()
+
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        if running_loop is loop:
+            loop.create_task(_close_transport_and_stop())
+            return
+
         try:
             try:
                 asyncio.run_coroutine_threadsafe(self.transport.close(), loop).result()
