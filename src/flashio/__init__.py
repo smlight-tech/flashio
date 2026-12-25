@@ -14,7 +14,21 @@ from wirespec.runtime import RuntimeCap, RuntimeHeader, RuntimeMode, ZsCapsInfo
 from wirespec.sbl_f2 import CpuId
 from wirespec.slzb import SlzbOsApiVersion
 
-from . import backends, dispatch, errors, events, firmware, probes, profiles, reset, runtime, session, sync, transport
+from . import (
+    backends,
+    dispatch,
+    errors,
+    events,
+    firmware,
+    probes,
+    profiles,
+    reset,
+    runtime,
+    session,
+    sync,
+    transport,
+    usb,
+)
 from .backends import (
     BACKEND_ENTRY_POINT_GROUP,
     DEFAULT_COALESCE_GAP,
@@ -129,6 +143,7 @@ from .transport import (
     transport_from_url,
     wire_tap,
 )
+from .usb import UsbDeviceInfo, read_usb_device_info, read_usb_product_name, usb_product_name
 
 logging.getLogger("flashio").addHandler(logging.NullHandler())
 
@@ -223,6 +238,7 @@ __all__ = [
     "Transport",
     "TransportError",
     "UnsupportedTargetError",
+    "UsbDeviceInfo",
     "VerificationError",
     "WebSerialTransport",
     "WireTapTransport",
@@ -258,6 +274,8 @@ __all__ = [
     "open_session",
     "probes",
     "profiles",
+    "read_usb_device_info",
+    "read_usb_product_name",
     "register_backend",
     "register_probe",
     "reset",
@@ -266,6 +284,8 @@ __all__ = [
     "sync",
     "transport",
     "transport_from_url",
+    "usb",
+    "usb_product_name",
     "wire_tap",
     "write_eui64",
 ]
