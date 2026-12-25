@@ -125,6 +125,7 @@ from .reset import (
     find_gpiochip_by_label,
     find_gpiochip_for_serial_port,
     make_active_low_boot_pattern,
+    reset_from_name,
 )
 from .runtime import RuntimeSession, RuntimeSwitchResult
 from .session import EntryMode, FlashSession
@@ -283,6 +284,7 @@ __all__ = [
     "register_backend",
     "register_probe",
     "reset",
+    "reset_from_name",
     "runtime",
     "session",
     "sync",

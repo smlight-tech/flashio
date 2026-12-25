@@ -28,9 +28,13 @@ from wirespec.sbl_f2 import CC2652P7
 from flashio import (
     BackendRegistry,
     BootloaderBackend,
+    DtrRtsReset,
     EntryMode,
     EraseMode,
+    EspAutoReset,
     EspBackend,
+    EspClassicReset,
+    EspUsbJtagReset,
     FirmwareImage,
     FlashSession,
     FlashWriteError,
@@ -38,11 +42,13 @@ from flashio import (
     ImageError,
     ImageValidationError,
     MemoryTransport,
+    NoopReset,
     ReadableBackend,
     RuntimeSession,
     SblBackend,
     TargetInfo,
     get_backend_entry,
+    reset_from_name,
     validate_firmware,
 )
 from flashio.backends.base import WriteProgressCallback
@@ -304,7 +310,7 @@ def test_validate_firmware_across_backends_and_formats() -> None:
         validate_firmware(bad_gbl, backend="gecko", profile=EFR32MG24_1024K, expected_profile=EFR32MG24_1024K)
 
 
-def test_builtin_backend_capabilities_and_reset_from_name() -> None:
+def test_builtin_backend_capabilities() -> None:
     sbl = get_backend_entry("sbl")
     assert sbl.supports_read_memory is True
     assert sbl.default_entry_mode == "hardware_only"
@@ -322,3 +328,22 @@ def test_builtin_backend_capabilities_and_reset_from_name() -> None:
     assert esp.default_entry_mode == "hardware_only"
     assert esp.supports_crash_loop_detection is False
     assert esp.supports_secondary_ieee is False
+
+
+def test_reset_from_name() -> None:
+    assert isinstance(reset_from_name("none"), NoopReset)
+    dtr = reset_from_name("dtr_rts")
+    assert isinstance(dtr, DtrRtsReset) and dtr.inverted is False
+    dtr_inv = reset_from_name("dtr_rts_inverted")
+    assert isinstance(dtr_inv, DtrRtsReset) and dtr_inv.inverted is True
+    assert isinstance(reset_from_name("esp_classic"), EspClassicReset)
+    assert isinstance(reset_from_name("esp_usb_jtag"), EspUsbJtagReset)
+    esp_auto = reset_from_name("esp_auto", port="/dev/ttyACM0")
+    assert isinstance(esp_auto, EspAutoReset)
+
+    with pytest.raises(ValueError, match="Unsupported reset strategy"):
+        reset_from_name("bogus")
+    with pytest.raises(ValueError, match="Unsupported reset strategy"):
+        reset_from_name("generic")
+    with pytest.raises(ValueError, match="Unsupported reset strategy"):
+        reset_from_name("generic2")
